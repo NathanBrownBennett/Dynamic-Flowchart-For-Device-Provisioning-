@@ -12,6 +12,11 @@ SUPPORTED_OPERATING_SYSTEMS = {'Windows 11', 'macOS', 'ChromeOS', 'Android', 'iP
 
 
 def _table_exists(connection, table):
+    if getattr(connection, 'backend', 'sqlite') == 'postgres':
+        return connection.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
+            (table,),
+        ).fetchone() is not None
     return connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
     ).fetchone() is not None
@@ -34,9 +39,10 @@ def _current(value, now):
     return parsed is not None and parsed > now
 
 
-def profile_catalogue_connection(connection, now=None):
+def profile_catalogue_connection(connection, now=None, target_products=0):
     """Return a compact, JSON-serialisable coverage and release-gate profile."""
     now = now or datetime.now(timezone.utc)
+    target_products = max(0, int(target_products or 0))
     required_tables = (
         'devices', 'device_catalogue_metadata', 'device_offers',
         'benchmark_results', 'security_evidence', 'support_lifecycle',
@@ -128,8 +134,11 @@ def profile_catalogue_connection(connection, now=None):
         'products_with_valid_security_evidence': distinct_devices(valid_security),
         'valid_support_records': len(valid_support),
         'products_with_valid_support': distinct_devices(valid_support),
+        'target_products': target_products,
+        'target_gap': max(0, target_products - product_count),
     }
     gates = {
+        'catalogue_target_reached': not target_products or product_count >= target_products,
         'product_identity_complete': product_count > 0 and identity_complete == product_count and duplicate_identity_count == 0,
         'catalogue_source_attributed': product_count > 0 and source_attributed == product_count,
         'current_offer_coverage': product_count > 0 and len(current_vendors) == product_count,
@@ -142,6 +151,8 @@ def profile_catalogue_connection(connection, now=None):
     issues = []
     if duplicate_identity_count:
         issues.append(f'{duplicate_identity_count} duplicate product identity record(s) detected.')
+    if not gates['catalogue_target_reached']:
+        issues.append(f'Catalogue target is {target_products} products; {counts["target_gap"]} more reviewed records are needed.')
     if counts['products_with_current_offer'] < product_count:
         issues.append('Some products have no current offer; they must not be shown as live purchasable results.')
     if not gates['multi_vendor_coverage']:

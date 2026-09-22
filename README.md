@@ -46,6 +46,15 @@ For non-Docker development and WSGI hosting, see
 is a founder-approved subdomain such as `provisioning.bstudiob.co.uk`; DNS and
 hosting changes are intentionally not performed by this repository workflow.
 
+### Supabase staging database
+
+Local development defaults to SQLite. Hosted staging can use Supabase
+PostgreSQL by setting `DATABASE_BACKEND=postgres` and the secret-only pooled
+`DATABASE_URL`, then running `python scripts/migrate_database.py` once before
+the web process starts. Flask remains the only database/API boundary; the
+React frontend never receives a Supabase key or database URL. See
+[SUPABASE_STAGING_RUNBOOK.md](SUPABASE_STAGING_RUNBOOK.md).
+
 ### React frontend development
 
 ```bash
@@ -62,8 +71,8 @@ frontend automatically, but is not required.
 
 ## Performance
 
-- The current public API reads the reviewed SQLite catalogue and applies
-  bounded server-side filters.
+- The current public API reads the reviewed catalogue through the shared
+  SQLite/PostgreSQL storage boundary and applies bounded server-side filters.
 - Provider data is intentionally not fetched in a browser request. A future
   permitted feed/API worker should record source, retrieval time and expiry.
 - Performance figures will be published after a representative hosted load

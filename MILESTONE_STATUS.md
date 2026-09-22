@@ -1,6 +1,54 @@
 # Milestone status and founder handoff
 
-Date: 2026-08-26
+Date: 2026-09-22
+
+## Current implementation pass: Supabase-compatible free pilot
+
+Implemented locally on branch `codex/dpt-supabase-pilot`; no push, merge,
+Render change, Supabase project, DNS change, credential entry or publication was
+performed.
+
+- Added a shared SQLAlchemy-backed storage boundary for local SQLite and hosted
+  PostgreSQL/ Supabase pooler connections. SQLite remains the deterministic
+  local-test backend; hosted startup refuses to serve an unmigrated PostgreSQL
+  schema.
+- Added versioned Alembic schema migration for the catalogue, offers, benchmark
+  evidence, security evidence, support lifecycle and provider-run tables.
+- Added a one-time `scripts/migrate_catalogue_to_postgres.py` command. It reads
+  a local SQLite catalogue read-only, rejects sample/fixture records, validates
+  through the normal feed contract, and preserves vendor/affiliate/evidence/
+  support/image metadata before writing the target catalogue.
+- Changed the Render blueprint to native Python/Gunicorn (no Docker required),
+  one worker for the Free pilot, `autoDeploy: true`, Postgres secret-only
+  configuration, a 50-product target and safe provider/scraping defaults.
+- Added a disabled-by-default scheduled reviewed Google Sheet sync workflow;
+  missing GitHub secrets cause a no-op and provider data is not fabricated.
+- Added target-product and evidence-coverage gates to the read-only quality
+  profile. Security/performance ratings remain withheld until model-linked
+  evidence, support lifecycle and benchmark coverage are present.
+
+Verification for this pass:
+
+- Python backend suite: 44 passed.
+- Frontend contract suite: 3 passed.
+- Vite production build: passed.
+- Python compilation: passed.
+- SQLite-to-feed migration tests: 2 passed, including sample rejection.
+- `git diff --check`: passed.
+
+Remaining owner-controlled setup before a live Supabase-backed service:
+
+1. Create the BStudioB Supabase Free project and add its pooled PostgreSQL URL
+   to the Render service as the secret `DATABASE_URL`.
+2. Run `python scripts/migrate_database.py`, then load only an approved,
+   licensed catalogue; the target is 50 reviewed devices with at least two
+   current vendors per rated device.
+3. Configure approved provider/affiliate credentials and terms only after the
+   owner accepts them; keep live scraping disabled.
+4. Rehearse export/restore, monitoring, rate-limit and hosted browser checks.
+5. Keep the service invite-only until authentication/roles, durable storage,
+   backups and the evidence gates pass. Free-plan hosting is staging, not a
+   production-readiness claim.
 
 ## Completed locally
 
