@@ -38,17 +38,31 @@ Verification for this pass:
 
 Remaining owner-controlled setup before a live Supabase-backed service:
 
-1. Create the BStudioB Supabase Free project and add its pooled PostgreSQL URL
+1. Supabase capacity is currently blocked: the BStudioB Free organisation
+   already has two active projects, Buildy and Inspire Production, which uses
+   the Free allowance of two active projects. A third project requires pausing
+   one existing project or choosing paid capacity. Neither was changed. A
+   separate Free organisation does not add another allowance for the same
+   owner/admin. The create-project form is prepared for `device-provisioning-
+   toolkit-staging` in London, with Data API disabled and automatic RLS enabled;
+   it is waiting for owner-controlled database-password entry and project
+   creation.
+2. Once a Free slot is available, add the new project's pooled PostgreSQL URL
    to the Render service as the secret `DATABASE_URL`.
-2. Run `python scripts/migrate_database.py`, then load only an approved,
+3. Run `python scripts/migrate_database.py`, then load only an approved,
    licensed catalogue; the target is 50 reviewed devices with at least two
    current vendors per rated device.
-3. Configure approved provider/affiliate credentials and terms only after the
+4. Configure approved provider/affiliate credentials and terms only after the
    owner accepts them; keep live scraping disabled.
-4. Rehearse export/restore, monitoring, rate-limit and hosted browser checks.
-5. Keep the service invite-only until authentication/roles, durable storage,
+5. Rehearse export/restore, monitoring, rate-limit and hosted browser checks.
+6. Keep the service invite-only until authentication/roles, durable storage,
    backups and the evidence gates pass. Free-plan hosting is staging, not a
    production-readiness claim.
+
+Supabase Free project allowance was checked against the active BStudioB
+dashboard on 2026-09-23 and the current official pricing/billing documentation:
+two active projects per owner/admin allowance. No existing project was paused
+and no paid upgrade was selected.
 
 ## Completed locally
 
