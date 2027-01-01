@@ -1,10 +1,10 @@
 services:
   - type: web
     name: bstudiob-device-provisioning-staging
-    runtime: docker
+    runtime: python
     plan: free
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
+    buildCommand: python -m pip install -r requirements-hosting.txt && npm ci --prefix frontend && npm run build --prefix frontend
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120 wsgi:app
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
@@ -22,6 +22,10 @@ services:
         value: "true"
       - key: PROVIDER_SYNC_ENABLED
         value: "false"
+      - key: DATABASE_BACKEND
+        value: "postgres"
+      - key: DATABASE_URL
+        sync: false
       - key: RETAILER_SEARCH_TERMS
         value: "laptop,tablet,desktop computer"
       - key: RETAILER_RESULT_LIMIT
@@ -30,12 +34,12 @@ services:
         value: "0.5"
       - key: RETAILER_OBSERVATION_TTL_HOURS
         value: "12"
+      - key: CATALOGUE_TARGET_PRODUCTS
+        value: "50"
       - key: RETAILER_REFRESH_INTERVAL_MINUTES
         value: "360"
       - key: RETAILER_REQUEST_DELAY_SECONDS
         value: "0.5"
-      - key: DATABASE_PATH
-        value: /tmp/devices.db
       - key: PUBLIC_RATE_LIMIT
         value: "30"
       - key: PUBLIC_RATE_WINDOW
