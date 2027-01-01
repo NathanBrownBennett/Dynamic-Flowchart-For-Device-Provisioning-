@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { fetchCatalogueStatus, fetchComparisons, fetchCriteria, fetchDevice, fetchDevices, searchDevices } from './api'
+import { fetchCatalogueStatus, fetchComparisons, fetchCriteria, fetchDevice, fetchDevices, fetchFirebaseAuthConfig, fetchProtectedImage, searchDevices, setAuthFailureHandler, setAuthTokenProvider } from './api'
+import { initializeFirebaseAuth, observeFirebaseUser, signInWithEmail, signInWithGoogle, signOutFirebaseUser } from './firebaseClient'
+import { clearAccessOnAuthStateError, verifyEntitlementForUser } from './session'
 import './styles.css'
 
 const initialFilters = {
@@ -246,12 +248,56 @@ function VendorOffers({ device }) {
 
 function DeviceImage({ device, variant = 'card' }) {
   const [failed, setFailed] = useState(false)
-  useEffect(() => setFailed(false), [device.image])
+  const [imageSource, setImageSource] = useState(null)
+  const placeholderRef = useRef(null)
+  useEffect(() => {
+    setFailed(false)
+    setImageSource(null)
+    if (!device.image) return undefined
+
+    let active = true
+    let objectUrl = null
+    let observer = null
+    const controller = new AbortController()
+    const loadImage = () => {
+      fetchProtectedImage(device.image, { signal: controller.signal })
+        .then((blob) => {
+          if (!active) return
+          objectUrl = URL.createObjectURL(blob)
+          setImageSource(objectUrl)
+        })
+        .catch((error) => {
+          if (active && error?.name !== 'AbortError') setFailed(true)
+        })
+    }
+
+    if (variant === 'card' && typeof IntersectionObserver !== 'undefined' && placeholderRef.current) {
+      observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect()
+          loadImage()
+        }
+      })
+      observer.observe(placeholderRef.current)
+    } else {
+      loadImage()
+    }
+
+    return () => {
+      active = false
+      observer?.disconnect()
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [device.image, variant])
   const className = `device-image device-image-${variant}`
   if (!device.image || failed) {
     return <div className={`${className} device-image-placeholder`} role="img" aria-label={`Product image unavailable for ${device.name}`}><span aria-hidden="true">▣</span><small>Image unavailable</small></div>
   }
-  return <img className={className} src={device.image} alt={`${device.name} product image`} loading={variant === 'card' ? 'lazy' : 'eager'} onError={() => setFailed(true)} />
+  if (!imageSource) {
+    return <div ref={placeholderRef} className={`${className} device-image-placeholder device-image-loading`} role="img" aria-label={`Loading product image for ${device.name}`}><span aria-hidden="true">▣</span><small>Loading image…</small></div>
+  }
+  return <img className={className} src={imageSource} alt={`${device.name} product image`} onError={() => setFailed(true)} />
 }
 
 function DeviceCard({ device, onSelect }) {
@@ -354,6 +400,47 @@ function Guide() {
   return <section className="guide-view"><div className="view-heading"><span className="eyebrow">How the toolkit works</span><h1>Simple decisions, clearly explained.</h1><p className="lead">The toolkit helps you narrow a device choice, then shows what is known and what still needs evidence.</p></div><div className="guide-grid"><article><span className="guide-number">1</span><h2>Choose your situation</h2><p>Home, business or public-sector use changes the risks and priorities. Start with the situation that best matches the device.</p></article><article><span className="guide-number">2</span><h2>Compare the shortlist</h2><p>Rated devices are ranked by your chosen priority. Unrated devices remain visible but are never treated as having a zero score.</p></article><article><span className="guide-number">3</span><h2>Review the evidence</h2><p>A security rating requires an explicit OS, model-specific security evidence and a support lifecycle. A performance rating requires a sourced benchmark.</p></article><article><span className="guide-number">4</span><h2>Harden before use</h2><p>Follow the first-step settings, update, encryption and account-safety guidance before connecting the device to important data.</p></article></div><div className="notice guide-note"><strong>About live data.</strong> Prices and availability appear from configured retailer observations or approved feeds. Benchmarks and vulnerability evidence only appear when sourced. The pilot does not invent missing facts.</div></section>
 }
 
+function AccessPanel({ access, onSignIn, onSignOut, signedIn, busy, error }) {
+  const messages = {
+    checking: 'Checking your BStudioB product access…',
+    'signed-out': 'Sign in with the same BStudioB account you use on My Account. The catalogue opens only after BStudioB confirms an active Device Provisioning Toolkit licence.',
+    denied: 'This account does not have an active Device Provisioning Toolkit licence. Check My Account; if the free licence is not listed, contact BStudioB support to have access assigned. BStudioB assigns licences separately; creating an account alone does not grant access.',
+    reauthenticate: 'Your sign-in needs refreshing. Sign out, then sign in again to continue.',
+    unverified: 'Verify this email address through your BStudioB account, then sign out here and sign in again. The catalogue stays locked until the account is verified and has an active DPT licence.',
+    unavailable: 'Access could not be checked because the licensing service is unavailable. Catalogue data remains locked; please try again later.',
+    'config-unavailable': 'The central Firebase sign-in configuration is unavailable. The BStudioB service administrator needs to complete setup.',
+  }
+  const accountLink = <a className="account-management-link" href="https://bstudiob.co.uk/myaccount/" target="_blank" rel="noopener noreferrer">Create or manage your BStudioB account <span aria-hidden="true">↗</span></a>
+  const submitEmail = (event) => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    const email = String(values.get('email') || '').trim()
+    const password = String(values.get('password') || '')
+    form.reset()
+    onSignIn(email, password)
+  }
+  return <section className="access-panel" aria-labelledby="access-heading">
+    <span className="eyebrow">BStudioB account access</span>
+    <h2 id="access-heading">{access === 'entitled' ? 'Access confirmed' : 'Sign in to browse devices'}</h2>
+    <p role="status" aria-live="polite">{messages[access] || messages.unavailable}</p>
+    {error && <p className="access-error" role="alert">{error}</p>}
+    {access === 'checking' && <span className="access-progress">Checking access…</span>}
+    {(access === 'signed-out' || access === 'config-unavailable') && <button className="primary" onClick={() => onSignIn()} disabled={busy || access === 'config-unavailable'}>{busy ? 'Opening Google sign-in…' : 'Continue with Google'}</button>}
+    {access === 'signed-out' && <>
+      <div className="access-divider" aria-hidden="true"><span>or sign in with email</span></div>
+      <form className="email-signin-form" onSubmit={submitEmail}>
+        <label>BStudioB account email<input name="email" type="email" autoComplete="email" required maxLength="254" /></label>
+        <label>BStudioB account password<input name="password" type="password" autoComplete="current-password" required maxLength="256" /></label>
+        <button className="secondary" type="submit" disabled={busy}>Sign in with email</button>
+      </form>
+    </>}
+    {access !== 'entitled' && access !== 'checking' && accountLink}
+    {signedIn && access !== 'entitled' && <button className="secondary access-signout" onClick={onSignOut}>Sign out</button>}
+    <small>Sign-in state stays in memory for this tab. Password sign-in is sent directly to Firebase and is never stored by DPT. A BStudioB account must have the centrally assigned DPT licence. Creating an account does not automatically include a product licence.</small>
+  </section>
+}
+
 function App() {
   const [filters, setFilters] = useState(initialFilters)
   const [priority, setPriority] = useState('security')
@@ -368,6 +455,13 @@ function App() {
   const [route, setRoute] = useState(routeFromHash())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [access, setAccess] = useState('checking')
+  const [auth, setAuth] = useState(null)
+  const [signedIn, setSignedIn] = useState(false)
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const authEpoch = useRef(0)
+  const entitledRef = useRef(false)
 
   const context = useMemo(() => filters.use_case === 'Work' ? { use_case: filters.use_case, work_profile: filters.work_profile } : { use_case: filters.use_case }, [filters.use_case, filters.work_profile])
   const navigate = (view, id = null) => {
@@ -376,46 +470,152 @@ function App() {
     window.scrollTo({ top: 0, behavior: 'auto' })
   }
   const load = async (values = filters) => {
+    const requestEpoch = authEpoch.current
     setLoading(true); setError('')
     try {
       const payload = values.query ? await searchDevices(values) : await fetchDevices(values)
+      if (requestEpoch !== authEpoch.current || !entitledRef.current) return
       setDevices(payload.items || []); setTotal(payload.total || 0)
       const params = new URLSearchParams(Object.fromEntries(Object.entries(values).filter(([, value]) => value !== '' && value !== 0)))
       window.history.replaceState({}, '', `${window.location.pathname}?${params}${window.location.hash}`)
-    } catch (err) { setError(err.message) } finally { setLoading(false) }
+    } catch (err) { if (requestEpoch === authEpoch.current) setError(err.message) } finally { if (requestEpoch === authEpoch.current) setLoading(false) }
   }
 
   useEffect(() => {
     const onHashChange = () => setRoute(routeFromHash())
     window.addEventListener('hashchange', onHashChange)
-    load(); fetchCatalogueStatus().then(setCatalogueStatus).catch(() => {}); fetchCriteria().then((payload) => setCriteria({ ...fallbackCriteria, ...payload })).catch(() => {})
-    return () => window.removeEventListener('hashchange', onHashChange)
+    let active = true
+    let unsubscribe = null
+    setAuthFailureHandler((status) => {
+      authEpoch.current += 1
+      entitledRef.current = false
+      setAuthTokenProvider(null)
+      setAccess(status === 401 ? 'reauthenticate' : status === 403 ? 'denied' : 'unavailable')
+      setLoading(false)
+      setCatalogueStatus(null); setDevices([]); setSelected(null); setComparisons([]); setTotal(0)
+    })
+    fetchFirebaseAuthConfig().then((config) => {
+      if (!active) return
+      const instance = initializeFirebaseAuth(config)
+      setAuth(instance)
+      unsubscribe = observeFirebaseUser(instance, async (user) => {
+        if (!active) return
+        const currentRun = ++authEpoch.current
+        entitledRef.current = false
+        setSignedIn(Boolean(user))
+        setAuthError('')
+        if (user?.email && user.emailVerified === false) {
+          setAuthTokenProvider(null)
+          setAccess('unverified')
+          setCatalogueStatus(null)
+          setDevices([]); setSelected(null); setComparisons([]); setTotal(0)
+          setLoading(false)
+          return
+        }
+        setAccess(user ? 'checking' : 'signed-out')
+        setCatalogueStatus(null)
+        setDevices([]); setSelected(null); setComparisons([]); setTotal(0)
+        const result = await verifyEntitlementForUser(user, {
+          setTokenProvider: setAuthTokenProvider,
+          checkEntitlement: fetchCatalogueStatus,
+          isCurrent: () => active && currentRun === authEpoch.current,
+        })
+        if (!active || currentRun !== authEpoch.current) return
+        setAccess(result.state)
+        if (result.state === 'entitled') {
+          entitledRef.current = true
+          setCatalogueStatus(result.payload)
+          const [criteriaPayload] = await Promise.all([
+            fetchCriteria().catch(() => null),
+            load(initialFilters),
+          ])
+          if (active && currentRun === authEpoch.current && criteriaPayload) setCriteria({ ...fallbackCriteria, ...criteriaPayload })
+        } else {
+          setLoading(false)
+        }
+      }, () => {
+        if (!active) return
+        authEpoch.current += 1
+        clearAccessOnAuthStateError({
+          setTokenProvider: setAuthTokenProvider,
+          setEntitled: (value) => { entitledRef.current = value },
+          clearProductData: () => {
+            setSignedIn(false)
+            setCatalogueStatus(null); setDevices([]); setSelected(null); setComparisons([]); setTotal(0)
+          },
+        })
+        setAuthError('Google sign-in could not be initialized. Refresh the page or contact BStudioB support.')
+        setAccess('unavailable')
+        setLoading(false)
+      })
+    }).catch((configError) => {
+      if (!active) return
+      setAuthError(configError?.status === 503
+        ? 'Firebase sign-in setup is not available from the central service yet.'
+        : 'Could not load the sign-in configuration. Please try again later.')
+      setAccess('config-unavailable')
+      setLoading(false)
+    })
+    return () => { active = false; authEpoch.current += 1; entitledRef.current = false; setAuthFailureHandler(null); unsubscribe?.(); window.removeEventListener('hashchange', onHashChange) }
   }, [])
   useEffect(() => {
-    if (route.view === 'detail' && route.id && (!selected || selected.id !== route.id)) select(route.id)
-  }, [route.view, route.id])
+    if (access === 'entitled' && route.view === 'detail' && route.id && (!selected || selected.id !== route.id)) select(route.id)
+  }, [access, route.view, route.id, selected?.id])
   const update = (event) => setFilters({ ...filters, [event.target.name]: event.target.value })
   const securityCoverage = devices.filter((device) => device.security?.score != null).length
   const performanceCoverage = devices.filter((device) => device.benchmark?.overall_index != null).length
   const sortedDevices = [...devices].sort((a, b) => { const price = (device) => currentOffer(device)?.total_price ?? currentOffer(device)?.price ?? Number.POSITIVE_INFINITY; return sort === 'price' ? price(a) - price(b) : sort === 'performance' ? descendingRated(a.benchmark?.overall_index, b.benchmark?.overall_index) : descendingRated(a.security?.score, b.security?.score) })
-  const select = async (id) => { setError(''); try { const payload = await fetchDevice(id, context); setSelected(payload.item); setComparisons([]); setDetailTab('overview'); navigate('detail', id) } catch (err) { setError(err.message) } }
-  const compare = async () => { if (!selected) return; try { const payload = await fetchComparisons(selected.id, { category: 'same', price_range: 'similar', performance: 'similar', ...context }); setComparisons(payload.items || []) } catch (err) { setError(err.message) } }
+  const select = async (id) => { const requestEpoch = authEpoch.current; setError(''); try { const payload = await fetchDevice(id, context); if (requestEpoch !== authEpoch.current || !entitledRef.current) return; setSelected(payload.item); setComparisons([]); setDetailTab('overview'); navigate('detail', id) } catch (err) { if (requestEpoch === authEpoch.current) setError(err.message) } }
+  const compare = async () => { if (!selected) return; const requestEpoch = authEpoch.current; try { const payload = await fetchComparisons(selected.id, { category: 'same', price_range: 'similar', performance: 'similar', ...context }); if (requestEpoch === authEpoch.current && entitledRef.current) setComparisons(payload.items || []) } catch (err) { if (requestEpoch === authEpoch.current) setError(err.message) } }
   const chooseUseCase = (useCase) => setFilters({ ...filters, use_case: useCase })
   const clearFilters = () => { const next = { ...initialFilters, use_case: filters.use_case, work_profile: filters.work_profile }; setFilters(next); setPriority('security'); setSort('security'); load(next) }
-  const refreshCatalogue = async () => { setError(''); setLoading(true); try { const [status] = await Promise.all([fetchCatalogueStatus(), load(filters)]); setCatalogueStatus(status) } catch (err) { setError(err.message) } finally { setLoading(false) } }
+  const refreshCatalogue = async () => {
+    const requestEpoch = authEpoch.current
+    setError(''); setLoading(true)
+    try {
+      const [status] = await Promise.all([fetchCatalogueStatus(), load(filters)])
+      if (requestEpoch === authEpoch.current && entitledRef.current) setCatalogueStatus(status)
+    } catch (err) {
+      if (requestEpoch === authEpoch.current) setError(err.message)
+    } finally {
+      if (requestEpoch === authEpoch.current) setLoading(false)
+    }
+  }
+  const beginGoogleSignIn = async (email, password) => {
+    if (!auth) return
+    setAuthBusy(true); setAuthError('')
+    try {
+      if (email !== undefined) await signInWithEmail(auth, email, password)
+      else await signInWithGoogle(auth)
+    } catch (signInError) {
+      const code = signInError?.code
+      setAuthError(code === 'auth/popup-blocked' ? 'Your browser blocked the Google sign-in window. Allow pop-ups for this site and try again.'
+        : code === 'auth/popup-closed-by-user' ? 'The sign-in window was closed before sign-in finished.'
+          : email !== undefined ? 'Email sign-in could not be completed. Check your details or use My Account for account help.'
+            : 'Google sign-in could not be completed. The central Google sign-in setup may need attention.')
+    } finally { setAuthBusy(false) }
+  }
+  const endGoogleSignIn = async () => {
+    if (auth) await signOutFirebaseUser(auth).catch(() => {})
+    authEpoch.current += 1; entitledRef.current = false
+    setAuthTokenProvider(null); setSignedIn(false); setAccess('signed-out')
+    setLoading(false); setDevices([]); setSelected(null); setComparisons([]); setCatalogueStatus(null); setTotal(0)
+  }
   const emptyState = ['Work', 'Government'].includes(filters.use_case)
     ? <><strong>{filters.use_case === 'Government' ? 'No public-sector shortlist is ready yet.' : 'No business shortlist is ready yet.'}</strong><p>The live catalogue does not yet contain enough confirmed OS, support or security evidence for this context. Relaxing filters may show products, but it will not create missing evidence.</p></>
     : <><strong>No devices matched these choices.</strong><p>Try increasing the budget or removing one filter.</p></>
 
   return <div className="app-shell">
-    <header className="app-bar"><a className="brand" href="#browse" onClick={() => navigate('browse')}><img className="brand-mark" src="/dpt-mark.svg" alt="" /><span><strong>Device Provisioning</strong><small>Toolkit by BStudioB</small></span></a><nav className="primary-nav" aria-label="Primary navigation"><button className={route.view === 'browse' ? 'active' : ''} onClick={() => navigate('browse')}>Browse devices</button><button className={route.view === 'guide' ? 'active' : ''} onClick={() => navigate('guide')}>How scoring works</button><button className={route.view === 'about' ? 'active' : ''} onClick={() => navigate('about')}>Why DPT</button></nav><span className="pilot-badge"><span className="pilot-full">Public pilot</span><span className="pilot-short">Pilot</span></span></header>
+    <header className="app-bar"><a className="brand" href="#browse" onClick={() => navigate('browse')}><img className="brand-mark" src="/dpt-mark.svg" alt="" /><span><strong>Device Provisioning</strong><small>Toolkit by BStudioB</small></span></a><nav className="primary-nav" aria-label="Primary navigation"><button className={route.view === 'browse' ? 'active' : ''} onClick={() => navigate('browse')}>Browse devices</button><button className={route.view === 'guide' ? 'active' : ''} onClick={() => navigate('guide')}>How scoring works</button><button className={route.view === 'about' ? 'active' : ''} onClick={() => navigate('about')}>Why DPT</button></nav><button className="account-button" onClick={() => signedIn ? endGoogleSignIn() : beginGoogleSignIn()} disabled={!auth || authBusy}>{signedIn ? 'Sign out' : 'Sign in'}</button><span className="pilot-badge"><span className="pilot-full">Invite-only pilot</span><span className="pilot-short">Pilot</span></span></header>
     <main className="page-shell">
+      {access !== 'entitled' && <AccessPanel access={access} onSignIn={beginGoogleSignIn} onSignOut={endGoogleSignIn} signedIn={signedIn} busy={authBusy} error={authError} />}
       {route.view === 'about' && <About />}
       {route.view === 'guide' && <Guide />}
       {route.view === 'detail' && selected && <DeviceDetail device={selected} comparisons={comparisons} context={context} detailTab={detailTab} onTabChange={setDetailTab} onCompare={compare} onBack={() => navigate('browse')} />}
       {route.view === 'detail' && !selected && <div className="notice">Loading this device review…</div>}
       {route.view === 'browse' && <>
-        <section className="browse-intro"><div><span className="eyebrow">Safer device decisions</span><h1>Find a device that fits.</h1><p>Compare devices for home, business or public-sector use. See the security trade-offs and practical steps in plain English.</p><div className="intro-actions"><a className="secondary" href="#about">Why this tool was created <span>→</span></a><span className="intro-note">Built from evidence-led provisioning research.</span></div></div><div className="status-panel"><strong>{catalogueStateLabel(catalogueStatus)}</strong><span>{catalogueStatus?.product_count ?? '—'} products · {catalogueStatus?.current_offer_count ?? 0} observed offers</span><small>Prices and evidence are labelled by freshness.</small><button className="quiet refresh-button" onClick={refreshCatalogue} disabled={loading}>↻ {loading ? 'Refreshing…' : 'Refresh catalogue'}</button></div></section>
+        <section className="browse-intro"><div><span className="eyebrow">Safer device decisions</span><h1>Find a device that fits.</h1><p>Compare devices for home, business or public-sector use. See the security trade-offs and practical steps in plain English.</p><div className="intro-actions"><a className="secondary" href="#about">Why this tool was created <span>→</span></a><span className="intro-note">Built from evidence-led provisioning research.</span></div></div><div className="status-panel"><strong>{access === 'entitled' ? catalogueStateLabel(catalogueStatus) : 'Invite-only access'}</strong><span>{access === 'entitled' ? `${catalogueStatus?.product_count ?? '—'} products · ${catalogueStatus?.current_offer_count ?? 0} observed offers` : 'Sign in to check your access and browse the catalogue.'}</span>{access === 'entitled' && <><small>Prices and evidence are labelled by freshness.</small><button className="quiet refresh-button" onClick={refreshCatalogue} disabled={loading}>↻ {loading ? 'Refreshing…' : 'Refresh catalogue'}</button></>}</div></section>
+        {access === 'entitled' && <>
         <DataQualityPanel status={catalogueStatus} />
         <section className="context-strip" aria-label="Choose your situation"><span className="context-label">I’m choosing for</span><div className="context-options"><button className={filters.use_case === 'Personal' ? 'selected' : ''} onClick={() => chooseUseCase('Personal')}>Home & personal</button><button className={filters.use_case === 'Work' ? 'selected' : ''} onClick={() => chooseUseCase('Work')}>Small business</button><button className={filters.use_case === 'Government' ? 'selected' : ''} onClick={() => chooseUseCase('Government')}>Public sector</button></div><button className="guide-link" onClick={() => navigate('guide')}>How it works →</button></section>
         <section className="search-panel"><div className="panel-heading"><div><span className="eyebrow">Find a shortlist</span><h2>Tell us what you need</h2></div><span className="step-label">1 of 2</span></div><form onSubmit={(event) => { event.preventDefault(); load() }}>
@@ -436,9 +636,10 @@ function App() {
           {catalogueStatus?.catalogue_mode === 'retailer_observation' && catalogueStatus.catalogue_state === 'current' && <div className="notice"><strong>Live retailer observations.</strong> Prices, stock and product details can change; confirm them on the linked retailer page before buying.</div>}
           {loading ? <div className="notice" role="status" aria-live="polite">Loading the current catalogue…</div> : sortedDevices.length ? <div className="device-grid">{sortedDevices.map(device => <DeviceCard key={device.id} device={device} onSelect={select} />)}</div> : <div className="notice empty-state">{emptyState}<div className="empty-actions"><button className="secondary" onClick={clearFilters}>Clear filters and browse</button></div></div>}
         </section>
+        </>}
       </>}
     </main>
-    <footer><p>The catalogue is guidance, not certification. Prices and availability must be checked before purchase.</p><p>This is a public pilot. No account, sign-up or personal data is collected here.</p></footer>
+    <footer><p>The catalogue is guidance, not certification. Prices and availability must be checked before purchase.</p><p>This is an invite-only pilot. BStudioB account sign-in confirms product access; an active central licence is required.</p></footer>
   </div>
 }
 

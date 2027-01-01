@@ -20,9 +20,9 @@ module.exports = defineConfig({
     }
   ],
   webServer: {
-    command: 'DATABASE_PATH=/tmp/device-provisioning-toolkit-e2e.db ALLOW_SAMPLE_DATA=true PORT=8012 SERVE_FRONTEND_AT_ROOT=true python app.py',
+    command: 'DPT_E2E_AUTH=true npm run build --prefix frontend -- --outDir /tmp/dpt-device-provisioning-e2e-dist --emptyOutDir && FRONTEND_DIST=/tmp/dpt-device-provisioning-e2e-dist DATABASE_PATH=/tmp/device-provisioning-toolkit-e2e.db ALLOW_SAMPLE_DATA=true PORT=8012 SERVE_FRONTEND_AT_ROOT=true PYTHONDONTWRITEBYTECODE=1 python app.py',
     port: 8012,
     timeout: 120_000,
-    reuseExistingServer: true
+    reuseExistingServer: false
   }
 });

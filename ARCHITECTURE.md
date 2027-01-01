@@ -27,9 +27,11 @@ browser -> /app/ React bundle -> /api/v1/* Flask contract -> existing rule engin
 
 ## Versioned API contract
 
-The frontend only relies on these read-oriented endpoints:
+The frontend only relies on these read-oriented endpoints. All catalogue,
+recommendation, comparison and source-status endpoints require a server-verified
+product entitlement; the public health endpoint contains no catalogue state.
 
-- `GET /api/v1/healthz` → liveness plus non-sensitive catalogue state.
+- `GET /api/v1/healthz` → minimal liveness/service/API version only.
 - `GET /readyz` → database/data readiness for a hosting probe.
 - `GET /api/v1/catalogue/status` → product/offer/evidence coverage plus
   source/freshness summaries and provider descriptors.
@@ -70,12 +72,28 @@ injection.
 
 | Route group | Purpose | Hosting status |
 | --- | --- | --- |
-| `GET /`, `/device/<id>`, `/resources`, `/flowchart/*` | Read-only catalogue, guidance and generated/static assets | Suitable for an invite-only pilot after normal web QA |
-| `GET /healthz` | Liveness probe | Publicly safe; returns no catalogue or secret data |
-| `POST /compare-devices`, `/generate-hardening-script` | Stateless user operations | Rate-limited in-process; add proxy/API limits in hosting |
-| `POST /search-live`, `/get-current-price` | Optional provider access | Disabled; approved provider adapters are required and legacy scraping is not a production fallback |
+| `GET /`, `/app/*`, `/assets/*` | Static React application shell and assets; no embedded catalogue | Public shell only; API calls remain denied until entitlement is verified |
+| `GET /api/v1/catalogue/status`, `/sources/*`, `/devices*`, `/criteria`; `POST /api/v1/search` | Catalogue, device, comparison, and source data | Server-verified product entitlement required; no production verifier is configured, so requests fail closed |
+| `GET /device/<id>`, `/flowchart/*`, `/static/flowcharts/*`, `/static/images/<number>.jpg` | Legacy device pages and catalogue imagery | Server-verified product entitlement required |
+| `GET /resources`, `/flowchart`, `/healthz`, `/readyz`, `/api/v1/healthz` | General help links, retired route notice, liveness and readiness | Public; health responses expose no catalogue counts or state |
+| `POST /compare-devices` | Retired legacy endpoint | Returns `410 Gone` |
+| `POST /generate-hardening-script` | User operation that produces device guidance | Server-verified product entitlement required; also rate-limited |
+| `POST /search-live`, `/get-current-price` | Cached catalogue/provider access | Server-verified product entitlement required; live retailer scraping stays disabled |
 | `POST /refresh-devices`, `/async-refresh`, `/validate-links` | Catalogue refresh/validation | Bearer operator gate; keep private until session auth, CSRF, audit logging and role checks exist |
-| `GET /api/image-proxy` | Image compatibility proxy | HTTPS exact-host allowlist, public-DNS check, no redirects, content-type and 5 MiB limit |
+| `GET /api/image-proxy` | Image compatibility proxy | Server-verified product entitlement plus HTTPS exact-host allowlist, public-DNS check, no redirects, content-type and 5 MiB limit |
+
+The local entitlement adapter sends a Firebase ID token to the Product License
+Manager's fixed `/api/entitlements/device-provisioning-toolkit/verify` endpoint.
+The Worker verifies the signed identity and checks the current DPT licence in
+one request. The adapter accepts only the exact product and literal `allow: true`.
+It stores no PLM session cookie and checks every protected request. Missing or
+invalid identity is denied, and an unavailable or mismatched service fails
+closed. A DPT-only containment deploy will deny licensed browse until the PLM
+Worker route is also deployed. Do
+not treat an email, browser-only session, client-side flag, or unverified
+bearer token as proof. Once deployed, missing credentials should receive
+`401`, denied entitlements `403`, and a licensing outage `503` without reading
+catalogue data.
 
 ## Configuration and data
 
@@ -86,9 +104,10 @@ production boundary needs a managed database, shared cache, background worker,
 provider egress policy, structured logs, metrics, alerting, backups and a
 recovery test.
 
-The current pilot frontend is designed for a public static showcase plus an
-invite-only interactive service. It uses a guided domestic/business workflow
-and does not collect public account data or organisation inventory in v1.
+The interactive frontend shell may be publicly reachable, but device and
+catalogue data are licensed and remain unavailable until the server verifies an
+entitlement. The static showcase is separate. The guided workflow does not
+collect public account data or organisation inventory in v1.
 
 ## Public showcase boundary
 

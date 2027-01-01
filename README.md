@@ -19,7 +19,6 @@ This application simplifies the provisioning of devices to employees or end-user
 - **Responsive Design**: Bootstrap 5 UI with dark/light mode support
 - **Online catalogue architecture**: Searchable reviewed products with a path to permitted provider feeds
 - **Plain-English security guidance**: Explain the practical meaning of device risks and hardening steps
-- **MacDexSec after-purchase check**: macOS device reviews link to BStudioB's free, read-only MacDexSec audit. The local app or source runs on the buyer's Mac and writes a private spreadsheet; DPT does not collect the report or claim the audit certifies the device.
 - **Safe provider boundary**: Live retailer access is disabled by default and must use approved feeds/APIs
 - **React/Vite frontend**: Optional same-service frontend served by Flask at `/app/`
 
@@ -42,17 +41,19 @@ interfaces to update catalogue records with source, retrieval time, expiry,
 price/availability caveats and attribution. The current live scraping routes
 remain disabled by default.
 
-For macOS devices, the review offers a MacDexSec step after purchase. The link
-opens the canonical [BStudioB MacDexSec download page](https://bstudiob.co.uk/macdexsec.html#downloads)
-so users can select the current Apple Silicon app or Python source for another
-Mac. This is a local companion tool, not an embedded browser scan or an
-additional DPT entitlement. Phase 5 requires separate Recovery or offline
-checks; DPT does not run them.
-
 For non-Docker development and WSGI hosting, see
 [HOSTING_NON_DOCKER.md](HOSTING_NON_DOCKER.md). The target BStudioB deployment
 is a founder-approved subdomain such as `provisioning.bstudiob.co.uk`; DNS and
 hosting changes are intentionally not performed by this repository workflow.
+
+### Supabase staging database
+
+Local development defaults to SQLite. Hosted staging can use Supabase
+PostgreSQL by setting `DATABASE_BACKEND=postgres` and the secret-only pooled
+`DATABASE_URL`, then running `python scripts/migrate_database.py` once before
+the web process starts. Flask remains the only database/API boundary; the
+React frontend never receives a Supabase key or database URL. See
+[SUPABASE_STAGING_RUNBOOK.md](SUPABASE_STAGING_RUNBOOK.md).
 
 ### React frontend development
 
@@ -70,8 +71,18 @@ frontend automatically, but is not required.
 
 ## Performance
 
-- The current public API reads the reviewed SQLite catalogue and applies
-  bounded server-side filters.
+- Product catalogue, recommendation, comparison, offer and device-image data
+  require a server-verified product entitlement before the shared
+  SQLite/PostgreSQL storage boundary is read. The public surface is limited to
+  health/readiness, the non-data app shell and assets, general help links, and
+  `/api/v1/auth/config`, which returns only validated browser-safe Firebase
+  sign-in configuration. The legacy `/device/<id>` URL is also a rate-limited
+  redirect to the app and does not look up or disclose a device. Even catalogue
+  status/freshness is licensed product data and requires entitlement. The
+  DPT-specific central verifier is implemented in the companion PLM Worker
+  candidate. The DPT gate may be deployed first to contain anonymous access;
+  licensed browse remains unavailable until that Worker is deployed and tested
+  with an authorised licensed account.
 - Provider data is intentionally not fetched in a browser request. A future
   permitted feed/API worker should record source, retrieval time and expiry.
 - Performance figures will be published after a representative hosted load

@@ -1,6 +1,232 @@
 # Milestone status and founder handoff
 
-Date: 2026-08-26
+## Direct entitlement candidate (2027-01-01)
+
+The current isolated branch combines the protected-data gate, Supabase storage
+work and MacDexSec onboarding from the existing branches. It replaces the
+two-request PLM session exchange with one fixed DPT entitlement request. The
+PLM Worker candidate verifies the Firebase ID token and reads the current
+licence on every request. A denied, revoked or unavailable decision fails
+closed. It does not depend on PLM cookies or the authentication route's
+30-request budget. The Worker uses D1-backed sessions for its other routes;
+the process-local session warning below described the separate Node server.
+
+Local checks: Python backend 70 passed with 11 subtests, frontend 14 passed,
+PLM Worker 81 passed and one optional test skipped, and Chromium browser 11
+passed with deterministic identity fixtures. Hosted checks remain pending. The
+public DPT host still serves anonymous protected data.
+
+**Release decision: containment only.** The current public host exposes
+catalogue data and images anonymously. Deploying this gate before the PLM
+route is available will deliberately close those reads while leaving licensed
+browse unavailable (`503`). That is not a usable product release. After the
+hosted anonymous-deny matrix passes, stage the PLM Worker, then verify an
+authorised licensed-user journey, revocation, outage and operator-mutation
+boundaries. Do not claim the product is fully launched until those checks pass.
+Earlier entries are historical snapshots, including the old cookie-based adapter.
+
+Date: 2026-10-24
+
+## Entitlement integration verification follow-up (2026-10-24)
+
+The isolated candidate remains local on `codex/dpt-auth-gate-sd`; no push,
+merge, Render action, DNS change, credential change or publication was made.
+The candidate diff was reviewed without removing unrelated/generated work.
+`.DS_Store`, Python bytecode and Playwright's generated `test-results` state
+are excluded from the release candidate and remain untouched in the worktree.
+
+- Compared the DPT adapter with the local Product License Manager implementation:
+  the PLM session manager issues an HttpOnly `plm_session` cookie. Corrected
+  the DPT server-to-server adapter to accept and forward only that cookie to
+  the fixed, HTTPS-allowlisted PLM host. Added a regression test for the real
+  cookie name. The session cookie remains server-side and is never returned to
+  the browser.
+- Updated the architecture description to distinguish the implemented local
+  Firebase-session/entitlement contract from the still-unverified deployed PLM
+  contract. Removed a stale test-server setting that implied licensing could
+  be disabled through an environment variable.
+- Closed an additional client-side fail-closed gap: if Firebase's auth-state
+  observer errors after a prior grant, the app now clears the bearer-token
+  provider and every cached product view. Added a focused regression test.
+- Local verification: Python backend 73/73, frontend unit/contract tests 14/14,
+  Chromium end-to-end 10/10, and the Vite production build passed. Python
+  compilation and `git diff --check` passed. E2E uses deterministic Firebase
+  and entitlement fixtures, not a real user or live entitlement.
+- BStudioB parent reported a fresh anonymous hosted check: `/healthz` returned
+  200 and `/api/v1/criteria` plus `/api/v1/devices` returned 200, with 24
+  catalogue records from the latter. No response body was re-fetched or
+  retained here. This establishes the currently deployed host is still not
+  protected by the local candidate.
+
+**Release decision: NO-GO.** The candidate is not deployed. Do not describe the
+hosted app as login- or licence-protected. Before staging, the founder must
+provide the approved PLM staging deployment/contract and an authorised test
+account or arrange the test sign-in without sharing credentials in source
+control or chat. Then rerun hosted checks for anonymous denial, licensed
+browse, sign-out, expiry/revocation, licensing outage, and operator mutations.
+The current PLM source's in-process session map and the Render service's
+ephemeral/free-tier storage are not evidence of durable session or catalogue
+state. No production/release approval is inferred from local test success.
+
+## Static-asset authorization follow-up (2026-10-23)
+
+Work completed only in `/Volumes/Adobe Scratch Disk/BStudioB LTD/device-provisioning-toolkit`
+on `codex/dpt-auth-gate-sd`. The Developer checkout, GitHub, Render, DNS and
+other provider state were not changed. This follow-up is local and has not been
+deployed.
+
+- Classified every file currently under Flask `static/` as either explicitly
+  public UI or entitlement-protected; a test requires the classification to
+  match the complete on-disk inventory. Screenshots, product images and
+  flowchart assets require a valid product entitlement. Unknown files fail
+  closed, paths are canonicalised, and symlink escapes are rejected.
+- Added protection to the legacy flowchart URL as well as Flask's static route.
+  Anonymous access to the legacy route remains denied, and it cannot follow a
+  symlink outside the static tree. Protected static retrieval shares the
+  existing bounded per-IP request budget, preventing repeated image requests
+  from multiplying central entitlement-service calls. The same budget runs
+  before entitlement checks on the legacy flowchart route and the server-rendered
+  homepage fallback when the React build is unavailable.
+- Completed the local Firebase browser-config and central entitlement-service
+  integration, plus a React/Firebase test-only adapter for browser tests. The
+  only public authentication bootstrap returns validated browser-safe config;
+  catalogue data still requires a server-side entitlement result. The default
+  licensing host is the approved staging endpoint. No production host or live
+  Firebase identity/entitlement path has been verified.
+- Browser verification exposed a missing `/dpt-mark.svg` response. Added a
+  narrow route to serve only that public built brand asset and a regression
+  test; the subsequent Chromium run confirmed HTTP 200 and SVG content type.
+
+Verification after this follow-up: Python backend 66/66, frontend 11/11
+(including nested cases), Chromium 7/7, Vite production build passed, and
+`git diff --check` passed. The Python suite emits a pre-existing
+`pytest-asyncio` loop-scope deprecation warning. Browser authentication and API
+responses use deterministic test fixtures; these checks do not prove live
+Firebase/PLM interoperability or a deployed access boundary.
+
+### Latest hosted check — NO-GO (2026-10-23 18:04 UTC)
+
+BStudioB operations supplied a fresh unauthenticated response-code check for
+`https://provisioning.bstudiob.co.uk/`: `/` returned `200`,
+`/api/v1/auth/config` returned `404`, `/static/flowchart.png` returned `200`,
+and `/static/images/1.jpg` returned `200`. These are response codes only; no
+response bodies or product data were downloaded or logged, and no state was
+changed. This is direct current evidence that the local access-control patch
+is not deployed and the hosted static assets remain publicly fetchable.
+
+**Release decision: NO-GO.** Keep the hosted service out of invite-only and
+production use until an explicitly approved deployment is completed and
+hosted tests demonstrate the intended anonymous denials and licensed-user
+access for catalogue APIs and protected static assets. Also verify denied and
+unavailable licensing states, mutation routes and security headers. The `200`
+root response alone is not proof of the login gate; the `404` auth bootstrap
+and protected-asset `200` responses show the current host does not match the
+local implementation.
+
+The original security remediation section below is historical where it says
+the central entitlement integration is absent. The integration is now present
+locally, but its live contract and the hosted route matrix remain unverified.
+Before any staging release, complete a reviewed patch, verify the exact central
+service contract and approved host, obtain explicit rollout approval, deploy,
+then test anonymous denial, licensed allow, denied account, service outage,
+protected static assets and admin mutation routes on the hosted service. No
+push, merge, deployment, DNS/hosting change, payment or legal acceptance was
+performed here.
+
+## Historical implementation record: product-data entitlement boundary (2026-10-23)
+
+Implemented locally in the isolated worktree
+`/Volumes/Adobe Scratch Disk/BStudioB LTD/device-provisioning-toolkit` on
+branch `codex/dpt-auth-gate-sd`. The original developer checkout was left
+untouched. This work has not been pushed, merged, or deployed.
+
+- Anonymous reads of catalogue, device, criteria, search, comparison, source,
+  legacy device-page, generated-flowchart, catalogue-image, image-proxy and
+  device-guidance routes now fail before database access.
+- Health/readiness endpoints expose only operational status; general help
+  links, the retired-flowchart notice, the non-data React shell and generic
+  interface backgrounds remain public.
+- The route gate requires a bounded Bearer token and a server-side entitlement
+  decision. It returns `401` for missing/malformed credentials, `403` for a
+  denied entitlement, and `503` if licensing is unavailable. A test-only
+  bypass is set directly by isolated test fixtures and cannot be enabled by a
+  deployment environment variable.
+- At the time of this entry, the central contract was not yet implemented.
+  The later local adapter now exchanges a Firebase ID token for a server-held
+  PLM session and requires `allow: true` for the fixed DPT product key. Its
+  cookie-name compatibility is regression-tested locally; deployment parity
+  and a real authorised account journey remain unverified. Never substitute
+  an email, client-side session or unverified flag for the central decision.
+- A DPT main-thread read-only probe reported anonymous `200` responses from the
+  public staging service before this local fix. The deployed service remains
+  exposed until a reviewed release is authorised and deployed; this local
+  branch does not change the live endpoint.
+- Remaining gates are the ones in the 2026-10-24 follow-up above: confirm the
+  deployed PLM contract and authorised test account, obtain specific staging
+  rollout approval, then verify the hosted access matrix without retaining
+  product response bodies.
+
+## Current implementation pass: Supabase-compatible free pilot
+
+Implemented locally on branch `codex/dpt-supabase-pilot`; no push, merge,
+Render change, Supabase project, DNS change, credential entry or publication was
+performed.
+
+- Added a shared SQLAlchemy-backed storage boundary for local SQLite and hosted
+  PostgreSQL/ Supabase pooler connections. SQLite remains the deterministic
+  local-test backend; hosted startup refuses to serve an unmigrated PostgreSQL
+  schema.
+- Added versioned Alembic schema migration for the catalogue, offers, benchmark
+  evidence, security evidence, support lifecycle and provider-run tables.
+- Added a one-time `scripts/migrate_catalogue_to_postgres.py` command. It reads
+  a local SQLite catalogue read-only, rejects sample/fixture records, validates
+  through the normal feed contract, and preserves vendor/affiliate/evidence/
+  support/image metadata before writing the target catalogue.
+- Changed the Render blueprint to native Python/Gunicorn (no Docker required),
+  one worker for the Free pilot, `autoDeploy: true`, Postgres secret-only
+  configuration, a 50-product target and safe provider/scraping defaults.
+- Added a disabled-by-default scheduled reviewed Google Sheet sync workflow;
+  missing GitHub secrets cause a no-op and provider data is not fabricated.
+- Added target-product and evidence-coverage gates to the read-only quality
+  profile. Security/performance ratings remain withheld until model-linked
+  evidence, support lifecycle and benchmark coverage are present.
+
+Verification for this pass:
+
+- Python backend suite: 44 passed.
+- Frontend contract suite: 3 passed.
+- Vite production build: passed.
+- Python compilation: passed.
+- SQLite-to-feed migration tests: 2 passed, including sample rejection.
+- `git diff --check`: passed.
+
+Remaining owner-controlled setup before a live Supabase-backed service:
+
+1. Supabase capacity is currently blocked: the BStudioB Free organisation
+   already has two active projects, Buildy and Inspire Production, which uses
+   the Free allowance of two active projects. A third project requires pausing
+   one existing project or choosing paid capacity. Neither was changed. A
+   separate Free organisation does not add another allowance for the same
+   owner/admin. The create-project form is prepared for `device-provisioning-
+   toolkit-staging` in London, with Data API disabled and automatic RLS enabled;
+   it is waiting for owner-controlled database-password entry and project
+   creation.
+2. Once a Free slot is available, add the new project's pooled PostgreSQL URL
+   to the Render service as the secret `DATABASE_URL`.
+3. Run `python scripts/migrate_database.py`, then load only an approved,
+   licensed catalogue; the target is 50 reviewed devices with at least two
+   current vendors per rated device.
+4. Configure approved provider/affiliate credentials and terms only after the
+   owner accepts them; keep live scraping disabled.
+5. Rehearse export/restore, monitoring, rate-limit and hosted browser checks.
+6. Keep the service invite-only until authentication/roles, durable storage,
+   backups and the evidence gates pass. Free-plan hosting is staging, not a
+   production-readiness claim.
+
+Supabase Free project allowance was checked against the active BStudioB
+dashboard on 2026-09-23 and the current official pricing/billing documentation:
+two active projects per owner/admin allowance. No existing project was paused
+and no paid upgrade was selected.
 
 ## Completed locally
 
@@ -269,8 +495,10 @@ and monitoring remain separate production gates.
 - Backend tests pass 16/16, frontend contracts 3/3, Playwright passes 8/8,
   production frontend build and Python compilation pass, and Python/JavaScript
   runtime dependency audits report no known vulnerabilities.
-- The public pilot remains staging-grade pending the production gates documented
-  in `SECURITY_ASSESSMENT.md`.
+- The historical anonymous-read pilot was staging-grade and has since been
+  replaced in the current local branch by the entitlement boundary documented
+  above. It remains un-deployed pending the release gates in
+  `SECURITY_ASSESSMENT.md`.
 
 ## Catalogue evidence completion pass (2026-08-27)
 
@@ -339,7 +567,7 @@ Implemented locally:
 - Added a read-only published Google Sheets CSV adapter with exact HTTPS host
   allowlisting, no redirects, bounded response bytes, row/column/cell limits,
   UTF-8 CSV parsing and nested offer/evidence JSON columns.
-- Added TTL-limited read-through refresh on public catalogue reads and a
+- Added TTL-limited read-through refresh on catalogue reads and a
   bearer-protected `/admin/catalogue/sync-google-sheet` manual refresh route.
 - Feed validation completes before atomic SQLite replacement; failed or empty
   refreshes preserve the last good catalogue.

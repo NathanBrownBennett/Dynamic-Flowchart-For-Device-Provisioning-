@@ -1,6 +1,5 @@
-from flask import Flask, render_template, request, jsonify, send_file, send_from_directory, Response, abort, redirect
+from flask import Flask, current_app, render_template, request, jsonify, send_file, send_from_directory, Response, abort, redirect
 import os
-import sqlite3
 import html
 from datetime import datetime, timezone, timedelta
 try:
@@ -24,6 +23,17 @@ from integrations.providers import provider_descriptors
 from integrations.worker import run_provider
 from integrations.google_sheet import GoogleSheetNotConfigured, fetch_catalogue_feed
 from integrations.quality import profile_catalogue_connection
+from integrations.licensing import (
+    DEFAULT_LICENSE_SERVICE_BASE_URL,
+    check_product_entitlement as _check_central_product_entitlement,
+    firebase_web_config,
+)
+from storage.database import (
+    DatabaseConfigurationError,
+    DatabaseError,
+    DatabaseSettings,
+    connect_database as _storage_connect_database,
+)
 
 app = Flask(__name__)
 
@@ -51,20 +61,88 @@ app.config.update(
     GOOGLE_SHEETS_SYNC_TTL_MINUTES=max(15, min(int(os.environ.get('GOOGLE_SHEETS_SYNC_TTL_MINUTES', '360')), 1440)),
     CATALOGUE_TTL_HOURS=max(1, min(int(os.environ.get('CATALOGUE_TTL_HOURS', '168')), 744)),
     OFFER_TTL_HOURS=max(1, min(int(os.environ.get('OFFER_TTL_HOURS', '48')), 168)),
+    CATALOGUE_TARGET_PRODUCTS=max(0, min(int(os.environ.get('CATALOGUE_TARGET_PRODUCTS', '50')), 1000)),
     RETAILER_SEARCH_TERMS=os.environ.get('RETAILER_SEARCH_TERMS', 'laptop,tablet,desktop computer'),
     RETAILER_RESULT_LIMIT=max(1, min(int(os.environ.get('RETAILER_RESULT_LIMIT', '8')), 20)),
     RETAILER_OBSERVATION_TTL_HOURS=max(1, min(int(os.environ.get('RETAILER_OBSERVATION_TTL_HOURS', '12')), 48)),
     RETAILER_REFRESH_INTERVAL_MINUTES=max(15, min(int(os.environ.get('RETAILER_REFRESH_INTERVAL_MINUTES', '360')), 1440)),
     RETAILER_MIN_REFRESH_RATIO=max(0.1, min(float(os.environ.get('RETAILER_MIN_REFRESH_RATIO', '0.5')), 1.0)),
+    DATABASE_BACKEND=os.environ.get('DATABASE_BACKEND', 'postgres' if os.environ.get('DATABASE_URL') else 'sqlite'),
+    DATABASE_URL=os.environ.get('DATABASE_URL', ''),
     DATABASE_PATH=os.environ.get('DATABASE_PATH', os.path.join(app.root_path, 'devices.db')),
     IMAGE_PROXY_MAX_BYTES=max(65536, min(int(os.environ.get('IMAGE_PROXY_MAX_BYTES', '5242880')), 10485760)),
     PUBLIC_RATE_LIMIT=max(1, min(int(os.environ.get('PUBLIC_RATE_LIMIT', '30')), 1000)),
     PUBLIC_RATE_WINDOW=max(1, min(int(os.environ.get('PUBLIC_RATE_WINDOW', '60')), 3600)),
     FRONTEND_DIST=os.environ.get('FRONTEND_DIST', os.path.join(app.root_path, 'frontend', 'dist')),
     SERVE_FRONTEND_AT_ROOT=_env_bool('SERVE_FRONTEND_AT_ROOT', True),
+    LICENSE_SERVICE_BASE_URL=os.environ.get(
+        'LICENSE_SERVICE_BASE_URL', DEFAULT_LICENSE_SERVICE_BASE_URL
+    ),
     MAX_CONTENT_LENGTH=int(os.environ.get('MAX_CONTENT_LENGTH', '32768')),
     TRUST_PROXY_HEADERS=_env_bool('TRUST_PROXY_HEADERS', _env_bool('RENDER')),
+    # No environment variable can disable product authorization. The test-only
+    # bypass is enabled directly by isolated test fixtures, never by deployment.
+    PRODUCT_LICENSE_TEST_BYPASS=False,
 )
+
+
+# The static directory is not public by default. Keep only assets required to
+# render the signed-out UI public; every other current file needs an explicit
+# entitlement classification here and is checked against the on-disk inventory
+# by tests/test_security.py.
+STATIC_ASSET_CLASSES = {
+    'favicon.svg': 'public-ui',
+    'index.js': 'public-ui',
+    'style.css': 'public-ui',
+    'images/backgrounds/1.png': 'public-ui',
+    'images/backgrounds/2.jpg': 'public-ui',
+    '.DS_Store': 'entitlement-protected',
+    'Screenshot 2025-07-10 at 5.28.03\u202fPM.png': 'entitlement-protected',
+    'Screenshot 2025-07-10 at 5.28.20\u202fPM.png': 'entitlement-protected',
+    'Screenshot 2025-07-10 at 5.28.33\u202fPM.png': 'entitlement-protected',
+    'flowchart': 'entitlement-protected',
+    'flowchart.png': 'entitlement-protected',
+    'flowcharts/.DS_Store': 'entitlement-protected',
+    'flowcharts/1.svg': 'entitlement-protected',
+    'flowcharts/1.svg.svg': 'entitlement-protected',
+    'flowcharts/10.svg.svg': 'entitlement-protected',
+    'flowcharts/2.svg': 'entitlement-protected',
+    'flowcharts/2.svg.svg': 'entitlement-protected',
+    'flowcharts/3.svg': 'entitlement-protected',
+    'flowcharts/4.svg.svg': 'entitlement-protected',
+    'flowcharts/5.svg.svg': 'entitlement-protected',
+    'flowcharts/6.svg.svg': 'entitlement-protected',
+    'flowcharts/8.svg.svg': 'entitlement-protected',
+    'images/.DS_Store': 'entitlement-protected',
+    'images/1.jpg': 'entitlement-protected',
+    'images/2.jpg': 'entitlement-protected',
+    'images/3.jpg': 'entitlement-protected',
+    'images/4.jpg': 'entitlement-protected',
+    'images/5.jpg': 'entitlement-protected',
+    'images/6.jpg': 'entitlement-protected',
+    'images/7.jpg': 'entitlement-protected',
+    'images/8.jpg': 'entitlement-protected',
+    'images/9.jpg': 'entitlement-protected',
+    'images/10.jpg': 'entitlement-protected',
+    'images/11.jpg': 'entitlement-protected',
+    'images/12.jpg': 'entitlement-protected',
+    'images/13.jpg': 'entitlement-protected',
+    'images/14.jpg': 'entitlement-protected',
+    'images/15.jpg': 'entitlement-protected',
+    'images/16.jpg': 'entitlement-protected',
+}
+
+
+def connect_database():
+    """Open the configured database without exposing backend details to routes."""
+    environment = {
+        'DATABASE_BACKEND': app.config.get('DATABASE_BACKEND', ''),
+        'DATABASE_URL': app.config.get('DATABASE_URL', ''),
+        'DATABASE_PATH': app.config.get('DATABASE_PATH', ''),
+    }
+    return _storage_connect_database(DatabaseSettings.from_environment(environment))
+
+
 if app.config['TRUST_PROXY_HEADERS']:
     # Render supplies exactly one trusted proxy hop in front of the service.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -141,29 +219,37 @@ def _accepted_image_url(value):
     return parsed.geturl()
 
 
+def _public_rate_limit_failure():
+    """Consume one request from the per-address public service budget."""
+    global RATE_LIMIT_LAST_SWEEP
+    now = time.monotonic()
+    key = request.remote_addr or 'unknown'
+    window = app.config['PUBLIC_RATE_LIMIT']
+    rate_window = app.config['PUBLIC_RATE_WINDOW']
+    with RATE_LIMIT_LOCK:
+        if now - RATE_LIMIT_LAST_SWEEP >= rate_window or len(RATE_LIMIT_STATE) > 4096:
+            expired_keys = [address for address, stamps in RATE_LIMIT_STATE.items()
+                            if not stamps or now - stamps[-1] >= rate_window]
+            for address in expired_keys:
+                RATE_LIMIT_STATE.pop(address, None)
+            RATE_LIMIT_LAST_SWEEP = now
+        bucket = [stamp for stamp in RATE_LIMIT_STATE.get(key, []) if now - stamp < rate_window]
+        if len(bucket) >= window:
+            response = jsonify({'error': 'rate limit exceeded'})
+            response.headers['Retry-After'] = str(rate_window)
+            return response, 429
+        bucket.append(now)
+        RATE_LIMIT_STATE[key] = bucket
+    return None
+
+
 def public_rate_limited(view):
     """Small single-process guard; use provider/API rate limiting in hosting too."""
     @functools.wraps(view)
     def wrapped(*args, **kwargs):
-        global RATE_LIMIT_LAST_SWEEP
-        now = time.monotonic()
-        key = request.remote_addr or 'unknown'
-        window = app.config['PUBLIC_RATE_LIMIT']
-        rate_window = app.config['PUBLIC_RATE_WINDOW']
-        with RATE_LIMIT_LOCK:
-            if now - RATE_LIMIT_LAST_SWEEP >= rate_window or len(RATE_LIMIT_STATE) > 4096:
-                expired_keys = [address for address, stamps in RATE_LIMIT_STATE.items()
-                                if not stamps or now - stamps[-1] >= rate_window]
-                for address in expired_keys:
-                    RATE_LIMIT_STATE.pop(address, None)
-                RATE_LIMIT_LAST_SWEEP = now
-            bucket = [stamp for stamp in RATE_LIMIT_STATE.get(key, []) if now - stamp < rate_window]
-            if len(bucket) >= window:
-                response = jsonify({'error': 'rate limit exceeded'})
-                response.headers['Retry-After'] = str(rate_window)
-                return response, 429
-            bucket.append(now)
-            RATE_LIMIT_STATE[key] = bucket
+        limited = _public_rate_limit_failure()
+        if limited is not None:
+            return limited
         return view(*args, **kwargs)
     return wrapped
 
@@ -187,6 +273,90 @@ def admin_mutation_required(view):
     return wrapped
 
 
+def check_product_entitlement(token):
+    """Delegate Firebase-token verification and licence lookup centrally."""
+    return _check_central_product_entitlement(
+        token, current_app.config.get('LICENSE_SERVICE_BASE_URL')
+    )
+
+
+def _product_entitlement_failure():
+    """Return a denial response or None if an entitlement is verified."""
+    if current_app.testing and current_app.config.get('PRODUCT_LICENSE_TEST_BYPASS') is True:
+        return None
+
+    authorization = request.headers.get('Authorization', '')
+    scheme, separator, token = authorization.partition(' ')
+    token = token.strip()
+    if (scheme.lower() != 'bearer' or not separator or not token or len(token) > 8192 or
+            any(character.isspace() or ord(character) < 33 or ord(character) == 127
+                for character in token)):
+        return jsonify({'error': 'product authentication required'}), 401
+
+    try:
+        outcome = check_product_entitlement(token)
+    except Exception:
+        outcome = 'unavailable'
+    if outcome is True or outcome == 'allowed':
+        return None
+    if outcome is False or outcome == 'denied':
+        return jsonify({'error': 'product_entitlement_required'}), 403
+    return jsonify({'error': 'licensing_service_unavailable'}), 503
+
+
+def product_entitlement_required(view):
+    """Require a server-verifiable entitlement before serving product data."""
+    @functools.wraps(view)
+    def wrapped(*args, **kwargs):
+        failure = _product_entitlement_failure()
+        if failure is not None:
+            return failure
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def _resolved_static_asset(filename):
+    """Return the in-root canonical asset path, rejecting traversal and symlinks out."""
+    static_folder = app.static_folder
+    if not static_folder or not isinstance(filename, str) or not filename or '\\' in filename:
+        return None
+    try:
+        root = os.path.realpath(static_folder)
+        target = os.path.realpath(os.path.join(root, filename))
+        if os.path.commonpath((root, target)) != root or not os.path.isfile(target):
+            return None
+        return os.path.relpath(target, root).replace(os.sep, '/')
+    except (OSError, ValueError):
+        return None
+
+
+@app.before_request
+def protect_static_assets():
+    """Allow only classified UI files publicly; gate every other static asset."""
+    if request.endpoint != 'static':
+        return None
+
+    filename = (request.view_args or {}).get('filename')
+    canonical_name = _resolved_static_asset(filename)
+    if canonical_name is None:
+        abort(404)
+
+    access_class = STATIC_ASSET_CLASSES.get(canonical_name)
+    if access_class == 'public-ui':
+        return None
+    if access_class != 'entitlement-protected':
+        abort(404)
+
+    rate_limit_failure = _public_rate_limit_failure()
+    if rate_limit_failure is not None:
+        return rate_limit_failure
+    entitlement_failure = _product_entitlement_failure()
+    if entitlement_failure is not None:
+        return entitlement_failure
+    if os.path.basename(canonical_name).startswith('.'):
+        abort(404)
+
+
 @app.after_request
 def add_security_headers(response):
     """Baseline headers suitable for a reverse-proxy hosted deployment."""
@@ -194,13 +364,18 @@ def add_security_headers(response):
     response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
-    response.headers.setdefault('Cross-Origin-Opener-Policy', 'same-origin')
+    response.headers.setdefault('Cross-Origin-Opener-Policy', 'same-origin-allow-popups')
     response.headers.setdefault('Cross-Origin-Resource-Policy', 'same-origin')
     response.headers.setdefault(
         'Content-Security-Policy',
         "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; "
-        "form-action 'self'; object-src 'none'; img-src 'self' https: data:; "
-        "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
+        "form-action 'self'; object-src 'none'; img-src 'self' https: data: blob:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self' https://apis.google.com; "
+        "connect-src 'self' https://identitytoolkit.googleapis.com "
+        "https://securetoken.googleapis.com https://www.googleapis.com "
+        "https://firebaseinstallations.googleapis.com https://*.firebaseapp.com "
+        "https://*.web.app; frame-src https://accounts.google.com "
+        "https://*.firebaseapp.com https://*.web.app;"
     )
     if request.is_secure:
         response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
@@ -216,7 +391,7 @@ def healthz():
 def _database_readiness():
     """Return non-sensitive database/catalogue readiness information."""
     try:
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = connect_database()
         product_count = conn.execute('SELECT COUNT(*) FROM devices').fetchone()[0]
         offer_count = conn.execute('SELECT COUNT(*) FROM device_offers').fetchone()[0]
         conn.close()
@@ -226,7 +401,7 @@ def _database_readiness():
             ready = False
         return {'ready': ready, 'catalogue_state': catalogue_state,
                 'product_count': product_count, 'offer_count': offer_count}
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, DatabaseError) as exc:
         return {'ready': False, 'catalogue_state': 'unavailable',
                 'error': type(exc).__name__}
 
@@ -234,7 +409,7 @@ def _database_readiness():
 @app.route('/readyz')
 def readyz():
     status = _database_readiness()
-    return jsonify({'service': 'device-provisioning-toolkit', **status}), 200 if status['ready'] else 503
+    return jsonify({'service': 'device-provisioning-toolkit', 'ready': status['ready']}), 200 if status['ready'] else 503
 
 
 @app.route('/favicon.ico')
@@ -336,7 +511,7 @@ def get_cached_live_listings():
 
 def ensure_db_indexes():
     try:
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = connect_database()
         cursor = conn.cursor()
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_devices_name ON devices(name)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_devices_category ON devices(category)')
@@ -901,7 +1076,7 @@ def apply_rule_engine(devices_list: list, use_case: str, work_profile: str = 'ge
     return enriched
 
 def query_database(query, params):
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     cursor = conn.cursor()
     cursor.execute(query, params)
     results = cursor.fetchall()
@@ -991,13 +1166,13 @@ def _derived_identity(name, category='device'):
 
 def _catalogue_state(product_count=None, offer_count=None):
     if product_count is None or offer_count is None:
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = connect_database()
         product_count = conn.execute('SELECT COUNT(*) FROM devices').fetchone()[0]
         offer_count = conn.execute('SELECT COUNT(*) FROM device_offers').fetchone()[0]
         conn.close()
     if not product_count:
         return 'empty'
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     sample_count = conn.execute(
         "SELECT COUNT(*) FROM device_catalogue_metadata WHERE source_state = 'sample'"
     ).fetchone()[0]
@@ -1024,7 +1199,7 @@ def _catalogue_metadata_map(device_ids):
     if not device_ids:
         return {}
     placeholders = ','.join('?' for _ in device_ids)
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     rows = conn.execute(
         f'''SELECT device_id, source, source_url, retrieved_at, price_checked_at,
                    availability, expires_at, support_until, warranty,
@@ -1051,7 +1226,7 @@ def _vendor_offers_map(device_ids):
     if not device_ids:
         return {}
     placeholders = ','.join('?' for _ in device_ids)
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     rows = conn.execute(
         f'''SELECT device_id, provider, vendor, seller, url, affiliate_url,
                    product_identifier, condition, price, item_price, delivery_price,
@@ -1089,7 +1264,7 @@ def _evidence_map(table, device_ids):
     if not device_ids:
         return {}
     placeholders = ','.join('?' for _ in device_ids)
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     if table == 'benchmark_results':
         rows = conn.execute(
             f'''SELECT suite, version, workload, score, evidence_type, source_url,
@@ -1126,7 +1301,7 @@ def _support_map(device_ids):
     if not device_ids:
         return {}
     placeholders = ','.join('?' for _ in device_ids)
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     rows = conn.execute(
         f'''SELECT operating_system, support_until, patch_cadence, source_url,
                    checked_at, confidence, device_id
@@ -1244,7 +1419,7 @@ def _api_catalogue(filters):
         CASE COALESCE(m.confidence, 'unknown') WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
         LOWER(d.name), d.id'''
     start = (filters['page'] - 1) * filters['page_size']
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     total = conn.execute(
         'SELECT COUNT(*) FROM devices d LEFT JOIN device_catalogue_metadata m ON m.device_id = d.id' + where_sql,
         params,
@@ -1271,16 +1446,27 @@ def _api_catalogue(filters):
 
 @app.route('/api/v1/healthz')
 def api_healthz():
-    return jsonify({'status': 'ok', 'service': 'device-provisioning-toolkit', 'api_version': 'v1',
-                    'catalogue_state': _catalogue_state(),
-                    'live_data_required': app.config['LIVE_DATA_REQUIRED']})
+    return jsonify({'status': 'ok', 'service': 'device-provisioning-toolkit', 'api_version': 'v1'})
+
+
+@app.route('/api/v1/auth/config', methods=['GET'])
+@public_rate_limited
+def api_firebase_auth_config():
+    """Expose only central-service browser config so signed-out users can sign in."""
+    config = firebase_web_config(app.config.get('LICENSE_SERVICE_BASE_URL'))
+    if config is None:
+        return jsonify({'error': 'firebase_configuration_unavailable'}), 503
+    response = jsonify(config)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @app.route('/api/v1/catalogue/status', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_catalogue_status():
     _sync_google_sheet_catalogue()
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     rows = conn.execute('''SELECT source, MIN(source_url), MAX(retrieved_at),
                           MAX(price_checked_at), COUNT(*)
                           FROM device_catalogue_metadata GROUP BY source
@@ -1297,7 +1483,9 @@ def api_catalogue_status():
     source_state_rows = conn.execute(
         'SELECT source_state, COUNT(*) FROM device_catalogue_metadata GROUP BY source_state ORDER BY source_state'
     ).fetchall()
-    quality_profile = profile_catalogue_connection(conn)
+    quality_profile = profile_catalogue_connection(
+        conn, target_products=app.config['CATALOGUE_TARGET_PRODUCTS']
+    )
     conn.close()
     visible_product_count = product_count if app.config['ALLOW_SAMPLE_DATA'] else max(0, product_count - sample_count)
     return jsonify({
@@ -1331,12 +1519,13 @@ def api_catalogue_status():
 
 @app.route('/api/v1/sources/<path:source>/status', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_source_status(source):
     """Return coarse freshness status without exposing provider internals."""
     source = str(source or '').strip()[:160]
     if not source:
         return jsonify({'error': 'source is required'}), 400
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     row = conn.execute('''SELECT MAX(retrieved_at), MAX(price_checked_at),
                                 MAX(expires_at), COUNT(*)
                          FROM device_catalogue_metadata WHERE source = ?''', (source,)).fetchone()
@@ -1355,6 +1544,7 @@ def api_source_status(source):
 
 @app.route('/api/v1/devices', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_devices():
     try:
         _sync_google_sheet_catalogue()
@@ -1367,11 +1557,12 @@ def api_devices():
 
 @app.route('/api/v1/devices/<int:device_id>', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_device(device_id):
     _sync_google_sheet_catalogue()
     use_case = _normalise_use_case(request.args.get('use_case', 'Personal'))
     work_profile = _normalise_work_profile(request.args.get('work_profile', 'general_office'))
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     row = conn.execute('SELECT * FROM devices WHERE id = ?', (device_id,)).fetchone()
     metadata = conn.execute('SELECT source_state FROM device_catalogue_metadata WHERE device_id = ?', (device_id,)).fetchone()
     conn.close()
@@ -1382,6 +1573,7 @@ def api_device(device_id):
 
 @app.route('/api/v1/search', methods=['POST'])
 @public_rate_limited
+@product_entitlement_required
 def api_search():
     try:
         filters = _api_filters(request.get_json(silent=True) or {})
@@ -1393,6 +1585,7 @@ def api_search():
 
 @app.route('/api/v1/devices/<int:device_id>/comparisons', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_comparisons(device_id):
     category = request.args.get('category', 'same')
     price_range = request.args.get('price_range', 'similar')
@@ -1401,7 +1594,7 @@ def api_comparisons(device_id):
     work_profile = _normalise_work_profile(request.args.get('work_profile', 'general_office'))
     if category not in {'same', 'all'} or price_range not in {'similar', 'lower', 'higher', 'all'} or performance not in {'similar', 'higher', 'all'}:
         return jsonify({'error': 'comparison filter is invalid'}), 400
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     current = conn.execute('SELECT * FROM devices WHERE id = ?', (device_id,)).fetchone()
     if not current:
         conn.close()
@@ -1434,9 +1627,10 @@ def api_comparisons(device_id):
 
 @app.route('/api/v1/criteria', methods=['GET'])
 @public_rate_limited
+@product_entitlement_required
 def api_criteria():
     """Return bounded, data-backed choices for the guided frontend."""
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     visibility_clause = '' if app.config['ALLOW_SAMPLE_DATA'] else " AND COALESCE(m.source_state, 'sample') != 'sample'"
     categories = [row[0] for row in conn.execute(
         f'''SELECT DISTINCT d.category FROM devices d
@@ -1493,11 +1687,27 @@ def frontend_assets(filename):
         abort(404)
     return send_from_directory(os.path.join(dist, 'assets'), filename)
 
+
+@app.route('/dpt-mark.svg')
+def frontend_brand_mark():
+    """Serve the single public React brand asset from the built frontend."""
+    dist = app.config['FRONTEND_DIST']
+    asset_path = os.path.join(dist, 'dpt-mark.svg')
+    if not os.path.isfile(asset_path):
+        abort(404)
+    return send_from_directory(dist, 'dpt-mark.svg', mimetype='image/svg+xml')
+
 @app.route("/", methods=["GET", "POST"])
 def index():
     global form_submitted, error_occurred, devices
     if app.config['SERVE_FRONTEND_AT_ROOT'] and os.path.isdir(app.config['FRONTEND_DIST']):
         return serve_frontend('index.html')
+    rate_limit_failure = _public_rate_limit_failure()
+    if rate_limit_failure is not None:
+        return rate_limit_failure
+    entitlement_failure = _product_entitlement_failure()
+    if entitlement_failure is not None:
+        return entitlement_failure
     light_mode_image = 'static/images/backgrounds/2.jpg'
     dark_mode_image = 'static/images/backgrounds/1.png'
     form_submitted = False
@@ -1505,7 +1715,7 @@ def index():
     
     # Fetch recommended devices from the database
     print("Getting recommended devices")
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM devices')
     recommended_devices = cursor.fetchall()
@@ -1663,14 +1873,7 @@ def index():
 @app.route('/device/<int:device_id>')
 @public_rate_limited
 def device(device_id):
-    """Retire the legacy render-on-read detail page in favour of the React view."""
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
-    device = conn.execute('''SELECT d.id, COALESCE(m.source_state, d.source_state)
-                             FROM devices d LEFT JOIN device_catalogue_metadata m ON m.device_id = d.id
-                             WHERE d.id = ?''', (device_id,)).fetchone()
-    conn.close()
-    if not device or (not app.config['ALLOW_SAMPLE_DATA'] and device[1] == 'sample'):
-        abort(404)
+    """Redirect legacy device URLs without looking up or exposing product data."""
     return redirect(f'/#device/{device_id}', code=308)
 
 def create_flowchart(device, usage):
@@ -1681,7 +1884,7 @@ def create_flowchart(device, usage):
         'Government': 'GovernmentUseSoftware'
     }
 
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     cursor = conn.cursor()
 
     table_name = usage_to_table.get(usage, 'PersonalUseSoftware')  # Default to PersonalUseSoftware if usage is not found
@@ -1739,17 +1942,19 @@ def _write_flowchart_fallback(output_base, device, software_entries, security_en
         handle.write(svg)
 
 @app.route("/flowchart/<path:image_path>")
+@public_rate_limited
+@product_entitlement_required
 def serve_flowchart(image_path):
     # Only allow serving SVGs from static/flowcharts and reject path traversal.
     safe_name = os.path.basename(image_path)
     if safe_name != image_path or not safe_name.lower().endswith('.svg'):
         abort(404)
 
-    static_root = app.static_folder or os.path.join(app.root_path, 'static')
-    full_path = os.path.join(static_root, 'flowcharts', safe_name)
-    if not os.path.isfile(full_path):
+    canonical_path = _resolved_static_asset(os.path.join('flowcharts', safe_name))
+    if canonical_path is None or not canonical_path.startswith('flowcharts/'):
         abort(404)
 
+    full_path = os.path.join(app.static_folder or os.path.join(app.root_path, 'static'), *canonical_path.split('/'))
     return send_file(full_path, mimetype='image/svg+xml')
 
 @app.route("/flowchart")
@@ -1879,7 +2084,7 @@ def build_retailer_observation_feed(observations=None):
 
 def _record_provider_run(result):
     try:
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = connect_database()
         conn.execute(
             '''INSERT INTO provider_runs (provider, status, started_at, completed_at, item_count, error_summary)
                VALUES (?, ?, ?, ?, ?, ?)''',
@@ -1888,7 +2093,7 @@ def _record_provider_run(result):
         )
         conn.commit()
         conn.close()
-    except sqlite3.Error as exc:
+    except DatabaseError as exc:
         print(f"Could not record retailer observation run: {type(exc).__name__}")
 
 
@@ -1905,7 +2110,7 @@ def refresh_retailer_observation_catalogue(observations=None):
                       'started_at': started_at, 'completed_at': _utc_now(), 'item_count': 0,
                       'error_summary': 'No valid retailer observations were returned; previous data was preserved.'}
         else:
-            conn = sqlite3.connect(app.config['DATABASE_PATH'])
+            conn = connect_database()
             existing_count = conn.execute('SELECT COUNT(*) FROM devices').fetchone()[0]
             conn.close()
             minimum_safe_count = max(2, math.ceil(existing_count * app.config['RETAILER_MIN_REFRESH_RATIO']))
@@ -1966,7 +2171,7 @@ def replace_catalogue(products, feed_source='Curated local catalogue', feed_sour
     It never calls a scraper or invents an offer, benchmark or vulnerability.
     """
     retrieved_at = retrieved_at or _utc_now()
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     cursor = conn.cursor()
     try:
         cursor.execute('DELETE FROM device_offers')
@@ -2391,7 +2596,7 @@ def _sync_google_sheet_catalogue(force=False):
                 'status': 'succeeded', 'product_count': len(products),
                 'retrieved_at': retrieved_at,
             }
-        except (GoogleSheetNotConfigured, OSError, sqlite3.Error, ValueError,
+        except (GoogleSheetNotConfigured, OSError, DatabaseError, ValueError,
                 requests.RequestException) as exc:
             # Replacement occurs only after complete validation, so the last
             # good catalogue remains available after a failed refresh.
@@ -2428,10 +2633,24 @@ def sync_google_sheet_catalogue():
 
 
 def ensure_database_schema():
-    """Create the small pilot schema when a clean deployment has no DB file."""
+    """Create SQLite locally; require explicit migrations for hosted PostgreSQL."""
+    if app.config.get('DATABASE_BACKEND') == 'postgres':
+        conn = connect_database()
+        try:
+            row = conn.execute(
+                "SELECT to_regclass('public.device_catalogue_metadata')"
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or row[0] is None:
+            raise DatabaseConfigurationError(
+                'PostgreSQL schema is not migrated; run python scripts/migrate_database.py'
+            )
+        return
+
     database_dir = os.path.dirname(os.path.abspath(app.config['DATABASE_PATH']))
     os.makedirs(database_dir, exist_ok=True)
-    conn = sqlite3.connect(app.config['DATABASE_PATH'])
+    conn = connect_database()
     cursor = conn.cursor()
     cursor.execute('''CREATE TABLE IF NOT EXISTS devices
         (id INTEGER PRIMARY KEY, name TEXT, category TEXT, cpu_speed REAL,
@@ -2547,6 +2766,7 @@ ensure_db_indexes()
 
 @app.route("/api/image-proxy", methods=["GET"])
 @public_rate_limited
+@product_entitlement_required
 def image_proxy():
     """
     Proxy for external device images to handle CORS and caching.
@@ -2587,7 +2807,7 @@ def image_proxy():
         # Return image with caching headers
         return bytes(body), 200, {
             'Content-Type': content_type,
-            'Cache-Control': 'public, max-age=86400'  # Cache for 24 hours
+            'Cache-Control': 'private, no-store'
         }
     except Exception as e:
         print(f"Image proxy error: {e}")
@@ -2596,6 +2816,7 @@ def image_proxy():
 
 @app.route("/search-live", methods=["POST"])
 @public_rate_limited
+@product_entitlement_required
 def search_live():
     """Search the latest cached catalogue without triggering outbound requests."""
     try:
@@ -2620,6 +2841,7 @@ def search_live():
 
 @app.route("/get-current-price", methods=["POST"])
 @public_rate_limited
+@product_entitlement_required
 def get_current_price():
     """
     Get current pricing from specific retailer.
@@ -2633,7 +2855,7 @@ def get_current_price():
         if not device_name:
             return jsonify({'error': 'Device name required'}), 400
         
-        conn = sqlite3.connect(app.config['DATABASE_PATH'])
+        conn = connect_database()
         query = '''SELECT o.vendor, o.price, o.total_price, o.currency, o.availability,
                           o.checked_at, o.expires_at, o.url, d.name, m.source_state
                    FROM device_offers o JOIN devices d ON d.id = o.device_id
@@ -2905,6 +3127,7 @@ def build_hardening_script(os_name: str, task_ids: list):
 
 @app.route('/generate-hardening-script', methods=['POST'])
 @public_rate_limited
+@product_entitlement_required
 def generate_hardening_script():
     try:
         form_tasks = request.form.getlist('tasks')
