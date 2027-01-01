@@ -345,13 +345,28 @@ class SecurityBoundaryTests(unittest.TestCase):
                 responses = [
                     client.get('/api/v1/devices', headers={'Authorization': 'Basic fixture'}),
                     client.get('/api/v1/devices', headers={'Authorization': 'Bearer token with spaces'}),
-                    client.get('/api/v1/devices', headers={'Authorization': 'Bearer ' + ('x' * 8193)}),
+                    client.get('/api/v1/devices', headers={'Authorization': 'Bearer ' + ('x' * 16385)}),
                 ]
         finally:
             self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
 
         self.assertEqual([response.status_code for response in responses], [401, 401, 401])
         check_entitlement.assert_not_called()
+
+    def test_firebase_token_within_central_limit_reaches_entitlement_check(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        token = 'x' * 8193
+        try:
+            with patch('app.check_product_entitlement', return_value='denied') as check_entitlement:
+                response = self.app.test_client().get(
+                    '/api/v1/devices', headers={'Authorization': 'Bearer ' + token}
+                )
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 403)
+        check_entitlement.assert_called_once_with(token)
 
     def test_central_entitlement_service_outage_denies_a_well_formed_token(self):
         original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']

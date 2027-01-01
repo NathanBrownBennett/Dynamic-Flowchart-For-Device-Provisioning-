@@ -25,6 +25,7 @@ from integrations.google_sheet import GoogleSheetNotConfigured, fetch_catalogue_
 from integrations.quality import profile_catalogue_connection
 from integrations.licensing import (
     DEFAULT_LICENSE_SERVICE_BASE_URL,
+    MAX_FIREBASE_ID_TOKEN_LENGTH,
     check_product_entitlement as _check_central_product_entitlement,
     firebase_web_config,
 )
@@ -288,7 +289,8 @@ def _product_entitlement_failure():
     authorization = request.headers.get('Authorization', '')
     scheme, separator, token = authorization.partition(' ')
     token = token.strip()
-    if (scheme.lower() != 'bearer' or not separator or not token or len(token) > 8192 or
+    if (scheme.lower() != 'bearer' or not separator or not token or
+            len(token) > MAX_FIREBASE_ID_TOKEN_LENGTH or
             any(character.isspace() or ord(character) < 33 or ord(character) == 127
                 for character in token)):
         return jsonify({'error': 'product authentication required'}), 401
