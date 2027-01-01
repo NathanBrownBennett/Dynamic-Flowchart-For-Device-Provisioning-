@@ -1,5 +1,28 @@
 # Milestone status and founder handoff
 
+## Direct entitlement candidate (2027-01-01)
+
+The current isolated branch combines the protected-data gate, Supabase storage
+work and MacDexSec onboarding from the existing branches. It replaces the
+two-request PLM session exchange with one fixed DPT entitlement request. The
+PLM Worker candidate verifies the Firebase ID token and reads the current
+licence on every request. A denied, revoked or unavailable decision fails
+closed. It does not depend on PLM cookies or the authentication route's
+30-request budget. The Worker uses D1-backed sessions for its other routes;
+the process-local session warning below described the separate Node server.
+
+Local checks: Python backend 70 passed with 11 subtests, frontend 14 passed,
+PLM Worker 81 passed and one optional test skipped, and Chromium browser 11
+passed with deterministic identity fixtures. Hosted checks remain pending. The
+public DPT host still serves anonymous protected data.
+
+**Release decision: NO-GO until hosted verification.** Deploy PLM staging
+first, then verify its new route without storing a real ID token in logs.
+Deploy DPT only after checking the staging database and completing an
+authorised licensed-user journey, anonymous denial, revocation, outage and
+operator-mutation tests. Earlier entries are historical snapshots, including
+the old cookie-based adapter.
+
 Date: 2026-10-24
 
 ## Entitlement integration verification follow-up (2026-10-24)

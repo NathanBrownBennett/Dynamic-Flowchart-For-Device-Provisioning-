@@ -79,8 +79,9 @@ frontend automatically, but is not required.
   sign-in configuration. The legacy `/device/<id>` URL is also a rate-limited
   redirect to the app and does not look up or disclose a device. Even catalogue
   status/freshness is licensed product data and requires entitlement. The
-  production entitlement verifier is not configured yet, so licensed data
-  requests fail closed; this local change has not been deployed.
+  DPT-specific central verifier is implemented in the companion PLM Worker
+  candidate; hosted access remains unverified until both candidates are deployed
+  and tested with an authorised licensed account.
 - Provider data is intentionally not fetched in a browser request. A future
   permitted feed/API worker should record source, retrieval time and expiry.
 - Performance figures will be published after a representative hosted load

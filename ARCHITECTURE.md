@@ -82,14 +82,13 @@ injection.
 | `POST /refresh-devices`, `/async-refresh`, `/validate-links` | Catalogue refresh/validation | Bearer operator gate; keep private until session auth, CSRF, audit logging and role checks exist |
 | `GET /api/image-proxy` | Image compatibility proxy | Server-verified product entitlement plus HTTPS exact-host allowlist, public-DNS check, no redirects, content-type and 5 MiB limit |
 
-The local entitlement adapter now exchanges a Firebase ID token with the
-Product License Manager's `/api/auth/firebase/session` endpoint, then checks
-`/api/entitlements/device-provisioning-toolkit` using the returned server-held
-session cookie. It accepts only the exact product and `allow: true`; missing or
+The local entitlement adapter sends a Firebase ID token to the Product License
+Manager's fixed `/api/entitlements/device-provisioning-toolkit/verify` endpoint.
+The Worker verifies the signed identity and checks the current DPT licence in
+one request. The adapter accepts only the exact product and literal `allow: true`.
+It stores no PLM session cookie and checks every protected request. Missing or
 invalid identity is denied, and an unavailable or mismatched service fails
-closed. The local PLM source currently issues the `plm_session` cookie used by
-the adapter. This code-level contract has not yet been verified against the
-deployed PLM staging service, and the DPT candidate has not been deployed. Do
+closed. The DPT candidate has not been deployed. Do
 not treat an email, browser-only session, client-side flag, or unverified
 bearer token as proof. Once deployed, missing credentials should receive
 `401`, denied entitlements `403`, and a licensing outage `503` without reading

@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const fs = require('node:fs');
 
 const firebaseConfig = {
   apiKey: 'AIzaSyDPTTestConfigurationOnly000000000000',
@@ -166,6 +167,33 @@ test('a direct device link resumes its protected detail request after sign-in', 
   await page.getByRole('button', { name: /Sign in with email/i }).click();
   await expect(page.getByRole('heading', { name: 'Deep-linked licensed device' })).toBeVisible();
   expect(detailHeaders).toContain('Bearer dpt-e2e-entitled-token');
+});
+
+test('licensed Mac detail offers MacDexSec after purchase and includes it in the summary', async ({ page }) => {
+  await page.route('**/api/v1/catalogue/status', (route) => route.fulfill({
+    json: { api_version: 'v1', product_count: 1, current_offer_count: 0, catalogue_state: 'current' },
+  }));
+  await page.route('**/api/v1/criteria', (route) => route.fulfill({ json: { categories: [], brands: [], operating_systems: [], work_profiles: [] } }));
+  await page.route('**/api/v1/devices?**', (route) => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 50 } }));
+  await page.route('**/api/v1/devices/901?**', (route) => route.fulfill({ json: { api_version: 'v1', item: {
+    id: 901, name: 'Fixture Mac', os: 'macOS', category: 'Laptop',
+    security: { score: null, level: 'Unrated', limitations: [] },
+    benchmark: {}, catalogue: { source: 'fixture' }, offers: [], evidence_completeness: {},
+  } } }));
+  await page.route('**/api/v1/devices/901/comparisons**', (route) => route.fulfill({ json: { items: [], total: 0 } }));
+
+  await page.goto('/#device/901');
+  await page.getByLabel('BStudioB account email').fill('licensed@example.invalid');
+  await page.getByLabel('BStudioB account password').fill('test-only-password');
+  await page.getByRole('button', { name: /Sign in with email/i }).click();
+  await expect(page.getByRole('heading', { name: 'Audit your Mac when it arrives.' })).toBeVisible();
+  await expect(page.getByRole('link', { name: /Get MacDexSec/i }))
+    .toHaveAttribute('href', 'https://bstudiob.co.uk/macdexsec.html#downloads');
+  await expect(page.locator('.mac-audit-card')).toContainText('Reports stay on your Mac');
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: /Download summary/i }).click();
+  const summary = fs.readFileSync(await (await download).path(), 'utf8');
+  expect(summary).toContain('MacDexSec download: https://bstudiob.co.uk/macdexsec.html#downloads');
 });
 
 test('public methodology and invite-only wording remain available', async ({ page }) => {
