@@ -227,6 +227,17 @@ function HardeningSteps({ device }) {
   return <section className="guidance-block hardening-block"><h2>Practical hardening steps</h2><p className="small-note">These are safe baseline actions, not a guarantee. Menu names can vary by version. For an unknown OS, confirm the exact model and operating system first.</p><ol className="hardening-steps">{steps.map(([title, action, check]) => <li key={title}><strong>{title}</strong><span>{action}</span><small><b>Check:</b> {check}</small></li>)}</ol></section>
 }
 
+function MacDexSecOnboarding({ device }) {
+  if (device.os !== 'macOS') return null
+  return <section className="mac-audit-card" aria-labelledby="mac-audit-heading">
+    <div className="mac-audit-heading"><span className="mac-audit-mark" aria-hidden="true">⌁</span><div><span className="eyebrow">Included Mac security check</span><h2 id="mac-audit-heading">Audit your Mac when it arrives.</h2></div></div>
+    <p>MacDexSec is BStudioB’s free, read-only Mac audit. Run phases 1–4 after the first macOS update and before adding important data. It checks settings, persistence, permissions and other security signals, then creates a private spreadsheet of findings.</p>
+    <ol className="mac-audit-steps"><li>Update macOS and complete the initial setup.</li><li>Download MacDexSec for your Mac from BStudioB.</li><li>Run the audit, review ranked findings and investigate anything you do not recognise.</li></ol>
+    <div className="mac-audit-actions"><a className="primary" href="https://bstudiob.co.uk/macdexsec.html#downloads" target="_blank" rel="noopener noreferrer">Get MacDexSec <span aria-hidden="true">↗</span></a><span>Apple Silicon app or Python source for other Macs. Reports stay on your Mac unless you choose to share them.</span></div>
+    <p className="mac-audit-limit">A clean report does not prove a device is safe. Phase 5 uses separate Recovery and offline checks when deeper assurance is needed.</p>
+  </section>
+}
+
 function VendorOffers({ device }) {
   const offers = device.offers || []
   if (!offers.length) return <section className="comparison-box vendor-box"><div className="section-heading"><div><h3>Where to buy</h3><p className="small-note">No approved live vendor price feed is attached to this device yet.</p></div></div><div className="retailer-list">{(device.vendor_links || []).map((vendor) => <a key={vendor.vendor} href={vendor.url} target="_blank" rel="noreferrer noopener">Search {vendor.vendor}</a>)}</div><p className="small-note vendor-warning">These are vendor search links, not verified offers, so they are not ranked by price.</p></section>
@@ -294,6 +305,7 @@ function DeviceDetail({ device, comparisons, context, detailTab, onTabChange, on
       `Performance index: ${scoreValue(benchmark.overall_index, '/100')}`,
       `Lowest observed price: ${currentOffer(device) ? formatPrice(currentOffer(device)) : 'not currently observed'}`,
       `Catalogue source: ${catalogue.source || 'unknown'}`, `Retrieved: ${catalogue.retrieved_at || 'unknown'}`, `Expires: ${catalogue.expires_at || 'unknown'}`,
+      ...(device.os === 'macOS' ? ['', 'After purchase: Update macOS, then run the free, read-only MacDexSec audit on the Mac. Review its local spreadsheet before adding important data.', 'MacDexSec download: https://bstudiob.co.uk/macdexsec.html#downloads'] : []),
       '', 'Limitations:', ...(security.limitations || ['Heuristic comparison only.']), '', 'Review the source and organisation requirements before purchase or deployment.',
     ].join('\n')
     const blob = new Blob([summary], { type: 'text/plain;charset=utf-8' })
@@ -306,6 +318,7 @@ function DeviceDetail({ device, comparisons, context, detailTab, onTabChange, on
     <div className="context-row"><div className="context-pill">Recommendation for: <strong>{context.use_case === 'Work' ? 'Business' : context.use_case}</strong>{context.work_profile && context.use_case === 'Work' ? ` · ${context.work_profile.replaceAll('_', ' ')}` : ''}</div><span className="freshness-note">{catalogue.source || 'Source unavailable'} · {freshnessLabel(catalogue)}</span></div>
     <div className="metric-row"><Metric label="Security score" value={`${scoreValue(security.score, '%')} · ${security.level || 'Unrated'}`} /><Metric label="Performance score" value={scoreValue(benchmark.overall_index, '/100')} /><Metric label="Lowest observed price" value={currentOffer(device) ? formatPrice(currentOffer(device)) : 'Not observed'} /><Metric label="Memory" value={specValue(device.ram, 'GB', 'Not listed')} /><Metric label="Storage" value={specValue(device.storage, 'GB', 'Not listed')} /></div>
     <AssessmentSummary device={device} />
+    <MacDexSecOnboarding device={device} />
     <DetailTabs active={detailTab} onChange={onTabChange} />
     <div className="detail-content" id={`detail-panel-${detailTab}`} role="tabpanel" aria-labelledby={`detail-tab-${detailTab}`} tabIndex="0">
       {detailTab === 'overview' && <div className="detail-column overview-column">

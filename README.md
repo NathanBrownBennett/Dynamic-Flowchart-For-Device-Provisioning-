@@ -19,6 +19,7 @@ This application simplifies the provisioning of devices to employees or end-user
 - **Responsive Design**: Bootstrap 5 UI with dark/light mode support
 - **Online catalogue architecture**: Searchable reviewed products with a path to permitted provider feeds
 - **Plain-English security guidance**: Explain the practical meaning of device risks and hardening steps
+- **MacDexSec after-purchase check**: macOS device reviews link to BStudioB's free, read-only MacDexSec audit. The local app or source runs on the buyer's Mac and writes a private spreadsheet; DPT does not collect the report or claim the audit certifies the device.
 - **Safe provider boundary**: Live retailer access is disabled by default and must use approved feeds/APIs
 - **React/Vite frontend**: Optional same-service frontend served by Flask at `/app/`
 
@@ -40,6 +41,13 @@ worker may use permitted affiliate APIs, product feeds or approved retailer
 interfaces to update catalogue records with source, retrieval time, expiry,
 price/availability caveats and attribution. The current live scraping routes
 remain disabled by default.
+
+For macOS devices, the review offers a MacDexSec step after purchase. The link
+opens the canonical [BStudioB MacDexSec download page](https://bstudiob.co.uk/macdexsec.html#downloads)
+so users can select the current Apple Silicon app or Python source for another
+Mac. This is a local companion tool, not an embedded browser scan or an
+additional DPT entitlement. Phase 5 requires separate Recovery or offline
+checks; DPT does not run them.
 
 For non-Docker development and WSGI hosting, see
 [HOSTING_NON_DOCKER.md](HOSTING_NON_DOCKER.md). The target BStudioB deployment
