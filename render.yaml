@@ -12,6 +12,8 @@ services:
         value: "false"
       - key: SERVE_FRONTEND_AT_ROOT
         value: "true"
+      - key: LICENSE_SERVICE_BASE_URL
+        value: "https://product-license-manager-staging.nathan-e53.workers.dev"
       - key: ENABLE_LIVE_SCRAPING
         value: "false"
       - key: ALLOW_SAMPLE_DATA

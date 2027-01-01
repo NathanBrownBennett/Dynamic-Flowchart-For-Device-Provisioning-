@@ -1,132 +1,185 @@
 const { test, expect } = require('@playwright/test');
-const fs = require('node:fs');
 
-test.describe('Device Provisioning Toolkit - interactive pilot', () => {
-  test('home page explains the decision workflow', async ({ page }) => {
-    await page.goto('/');
-    await expect(page.getByRole('heading', { name: /Find a device that fits/i })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Browse devices/i })).toHaveClass(/active/);
-    await expect(page.getByRole('heading', { name: /Tell us what you need/i })).toBeVisible();
+const firebaseConfig = {
+  apiKey: 'AIzaSyDPTTestConfigurationOnly000000000000',
+  authDomain: 'dpt-test.invalid',
+  projectId: 'dpt-browser-tests',
+  appId: '1:123456789:web:test-only',
+};
+
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/v1/auth/config', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(firebaseConfig),
+  }));
+});
+
+test('built brand mark is served at its public application URL', async ({ request }) => {
+  const mark = await request.get('/dpt-mark.svg');
+  expect(mark.status()).toBe(200);
+  expect(mark.headers()['content-type']).toContain('image/svg+xml');
+  expect(await mark.text()).toContain('<svg');
+});
+
+test('public shell is available while catalogue requests remain gated when signed out', async ({ page }) => {
+  const protectedRequests = [];
+  page.on('request', (request) => {
+    if (/\/api\/v1\/(devices|search|criteria|catalogue\/status)/.test(request.url())) protectedRequests.push(request.url());
+  });
+  await page.goto('/');
+
+  await expect(page.getByRole('heading', { name: /Find a device that fits/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Sign in to browse devices/i })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Continue with Google/i })).toBeVisible();
+  await expect(page.getByRole('link', { name: /Create or manage your BStudioB account/i }))
+    .toHaveAttribute('href', 'https://bstudiob.co.uk/myaccount/');
+  await expect(page.getByRole('heading', { name: /Tell us what you need/i })).toHaveCount(0);
+  await expect(page.locator('.device-card')).toHaveCount(0);
+  expect(protectedRequests).toEqual([]);
+});
+
+test('registered but unlicensed account is denied without catalogue data requests', async ({ page }) => {
+  let catalogueDataRequests = 0;
+  await page.route('**/api/v1/catalogue/status', (route) => route.fulfill({
+    status: 403,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'product_entitlement_required' }),
+  }));
+  await page.route('**/api/v1/(criteria|devices|search)**', (route) => {
+    catalogueDataRequests += 1;
+    return route.fulfill({ json: { items: [], total: 0 } });
   });
 
-  test('primary navigation switches views without a long page scroll', async ({ page }) => {
-    await page.goto('/');
-    await page.getByRole('button', { name: /How scoring works/i }).click();
-    await expect(page.getByRole('heading', { name: /Simple decisions, clearly explained/i })).toBeVisible();
-    await expect(page).toHaveURL(/#guide/);
-    await page.getByRole('button', { name: /Browse devices/i }).click();
-    await expect(page.getByRole('heading', { name: /Tell us what you need/i })).toBeVisible();
-    await expect(page).toHaveURL(/#browse/);
+  await page.goto('/');
+  await page.getByRole('button', { name: /Continue with Google/i }).click();
+  await expect(page.getByText(/does not have an active Device Provisioning Toolkit licence/i)).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Tell us what you need/i })).toHaveCount(0);
+  expect(catalogueDataRequests).toBe(0);
+});
+
+test('unverified email account is blocked before entitlement or catalogue requests', async ({ page }) => {
+  let protectedRequests = 0;
+  page.on('request', (request) => {
+    if (/\/api\/v1\/(catalogue\/status|criteria|devices|search)/.test(request.url())) protectedRequests += 1;
+  });
+  await page.goto('/');
+  await page.getByLabel('BStudioB account email').fill('unverified@example.invalid');
+  await page.getByLabel('BStudioB account password').fill('test-only-password');
+  await page.getByRole('button', { name: /Sign in with email/i }).click();
+  await expect(page.getByText(/Verify this email address through your BStudioB account/i)).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Tell us what you need/i })).toHaveCount(0);
+  expect(protectedRequests).toBe(0);
+});
+
+test('verified email sign-in carries a bearer token to the protected API', async ({ page }) => {
+  const authHeaders = [];
+  await page.route('**/api/v1/catalogue/status', (route) => {
+    authHeaders.push(route.request().headers().authorization);
+    return route.fulfill({ json: { api_version: 'v1', product_count: 0, current_offer_count: 0, catalogue_state: 'empty' } });
+  });
+  await page.route('**/api/v1/criteria', (route) => route.fulfill({ json: { categories: [], brands: [], operating_systems: [], work_profiles: [] } }));
+  await page.route('**/api/v1/devices**', (route) => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 50 } }));
+
+  await page.goto('/');
+  await page.getByLabel('BStudioB account email').fill('licensed@example.invalid');
+  await page.getByLabel('BStudioB account password').fill('test-only-password');
+  await page.getByRole('button', { name: /Sign in with email/i }).click();
+  await expect(page.getByRole('heading', { name: 'Current catalogue' })).toBeVisible();
+  expect(authHeaders).toContain('Bearer dpt-e2e-entitled-token');
+});
+
+test('header sign-in button starts Google sign-in rather than email sign-in', async ({ page }) => {
+  await page.route('**/api/v1/catalogue/status', (route) => route.fulfill({
+    json: { api_version: 'v1', product_count: 0, current_offer_count: 0, catalogue_state: 'empty' },
+  }));
+  await page.route('**/api/v1/criteria', (route) => route.fulfill({ json: { categories: [], brands: [], operating_systems: [], work_profiles: [] } }));
+  await page.route('**/api/v1/devices**', (route) => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 50 } }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('banner').getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Current catalogue' })).toBeVisible();
+});
+
+test('a licensing outage clears previously loaded product data from the active page', async ({ page }) => {
+  let deviceRequests = 0;
+  await page.route('**/api/v1/catalogue/status', (route) => route.fulfill({
+    json: { api_version: 'v1', product_count: 1, current_offer_count: 0, catalogue_state: 'current' },
+  }));
+  await page.route('**/api/v1/criteria', (route) => route.fulfill({ json: { categories: [], brands: [], operating_systems: [], work_profiles: [] } }));
+  await page.route('**/api/v1/devices**', (route) => {
+    deviceRequests += 1;
+    if (deviceRequests > 1) {
+      return route.fulfill({ status: 503, json: { error: 'licensing_service_unavailable' } });
+    }
+    return route.fulfill({ json: { items: [{
+      id: 1,
+      name: 'Private licensed device',
+      category: 'Laptop',
+      os: 'Windows 11',
+      ram: 8,
+      storage: 256,
+      security: { score: 70, level: 'Good' },
+      offers: [],
+      catalogue: { source: 'fixture' },
+    }], total: 1, page: 1, page_size: 50 } });
   });
 
-  test('why DPT page explains the investigation and decision model', async ({ page }) => {
-    await page.goto('/');
-    await page.getByRole('button', { name: /Why DPT/i }).click();
-    await expect(page).toHaveURL(/#about/);
-    await expect(page.getByRole('heading', { name: /Buying a device is also a security decision/i })).toBeVisible();
-    await expect(page.getByRole('heading', { name: /What the investigation found/i })).toBeVisible();
-    await expect(page.locator('img[alt="Device Provisioning Toolkit shield mark"]')).toBeVisible();
+  await page.goto('/');
+  await page.getByLabel('BStudioB account email').fill('licensed@example.invalid');
+  await page.getByLabel('BStudioB account password').fill('test-only-password');
+  await page.getByRole('button', { name: /Sign in with email/i }).click();
+  await expect(page.getByRole('button', { name: /Review Private licensed device/i })).toBeVisible();
+  await page.getByRole('button', { name: /Show recommendations/i }).click();
+  await expect(page.getByText(/Access could not be checked because the licensing service is unavailable/i)).toBeVisible();
+  await expect(page.getByRole('button', { name: /Review Private licensed device/i })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Sign in to browse devices' })).toBeVisible();
+});
+
+test('a direct device link resumes its protected detail request after sign-in', async ({ page }) => {
+  const detailHeaders = [];
+  await page.route('**/api/v1/catalogue/status', (route) => route.fulfill({
+    json: { api_version: 'v1', product_count: 1, current_offer_count: 0, catalogue_state: 'current' },
+  }));
+  await page.route('**/api/v1/criteria', (route) => route.fulfill({ json: { categories: [], brands: [], operating_systems: [], work_profiles: [] } }));
+  await page.route('**/api/v1/devices?**', (route) => route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 50 } }));
+  await page.route('**/api/v1/devices/1?**', (route) => {
+    detailHeaders.push(route.request().headers().authorization);
+    return route.fulfill({ json: { api_version: 'v1', item: {
+      id: 1,
+      name: 'Deep-linked licensed device',
+      category: 'Laptop',
+      os: 'Windows 11',
+      security: { score: null, level: 'Unrated', limitations: [] },
+      benchmark: {},
+      catalogue: { source: 'fixture' },
+      offers: [],
+      evidence_completeness: {},
+    } } });
   });
+  await page.route('**/api/v1/devices/1/comparisons**', (route) => route.fulfill({ json: { items: [], total: 0 } }));
 
-  test('domestic search returns reviewed recommendations', async ({ page }) => {
-    await page.goto('/');
-    await page.getByLabel('What matters most?').selectOption('security');
-    await page.getByRole('button', { name: /Show recommendations/i }).click();
+  await page.goto('/#device/1');
+  await page.getByLabel('BStudioB account email').fill('licensed@example.invalid');
+  await page.getByLabel('BStudioB account password').fill('test-only-password');
+  await page.getByRole('button', { name: /Sign in with email/i }).click();
+  await expect(page.getByRole('heading', { name: 'Deep-linked licensed device' })).toBeVisible();
+  expect(detailHeaders).toContain('Bearer dpt-e2e-entitled-token');
+});
 
-    await expect(page.getByRole('heading', { name: /Current catalogue/i })).toBeVisible();
-    await expect(page.locator('.device-card').first()).toBeVisible();
-    await expect(page.locator('.device-card').first().getByRole('img')).toBeVisible();
-    await expect(page.locator('.score').first()).toContainText('%');
-  });
+test('public methodology and invite-only wording remain available', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /How scoring works/i }).click();
+  await expect(page.getByRole('heading', { name: /Simple decisions, clearly explained/i })).toBeVisible();
+  await page.getByRole('button', { name: /Why DPT/i }).click();
+  await expect(page.getByRole('heading', { name: /Buying a device is also a security decision/i })).toBeVisible();
+  await expect(page.locator('.pilot-badge')).toContainText(/Invite-only pilot/i);
+  await expect(page.locator('footer')).toContainText(/active central licence is required/i);
+});
 
-  test('a device card opens the full device-specific assessment', async ({ page }) => {
-    await page.goto('/');
-    const card = page.locator('.device-card').first();
-    await expect(card.getByText('Security', { exact: true })).toBeVisible();
-    await expect(card.getByText('Performance', { exact: true })).toBeVisible();
-    await card.click({ position: { x: 20, y: 20 } });
-
-    await expect(page.getByRole('heading', { name: /Ratings and evidence at a glance/i })).toBeVisible();
-    await expect(page.getByText('Device-specific assessment')).toBeVisible();
-    await page.getByRole('tab', { name: /Security/i }).click();
-    await expect(page.getByRole('heading', { name: /Practical hardening steps/i })).toBeVisible();
-    await page.getByRole('tab', { name: /Performance/i }).click();
-    await expect(page.getByRole('heading', { name: /What the known specifications suggest/i })).toBeVisible();
-    await expect(page.getByRole('heading', { name: /Improve performance/i })).toBeVisible();
-  });
-
-  test('Mac purchase guidance includes the local MacDexSec audit only for macOS', async ({ page }) => {
-    let operatingSystem = 'macOS';
-    await page.route('**/api/v1/devices/901?*', (route) => route.fulfill({
-      json: { item: { id: 901, name: 'Fixture laptop', os: operatingSystem, category: 'Laptops', cpu_vendor: 'Apple', security: {}, benchmark: {}, catalogue: {} } }
-    }));
-    await page.goto('/#device/901');
-    await expect(page.getByRole('heading', { name: 'Audit your Mac when it arrives.' })).toBeVisible();
-    await expect(page.getByRole('link', { name: /Get MacDexSec/i })).toHaveAttribute('href', 'https://bstudiob.co.uk/macdexsec.html#downloads');
-    await expect(page.locator('.mac-audit-card')).toContainText('Reports stay on your Mac');
-    const macSummary = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download summary/i }).click();
-    expect(fs.readFileSync(await (await macSummary).path(), 'utf8')).toContain('MacDexSec download: https://bstudiob.co.uk/macdexsec.html#downloads');
-
-    operatingSystem = 'Windows 11';
-    await page.reload();
-    await expect(page.getByRole('heading', { name: 'Fixture laptop' })).toBeVisible();
-    await expect(page.locator('.mac-audit-card')).toHaveCount(0);
-    const windowsSummary = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download summary/i }).click();
-    expect(fs.readFileSync(await (await windowsSummary).path(), 'utf8')).not.toContain('MacDexSec download:');
-  });
-
-  test('business role context reaches device review', async ({ page }) => {
-    await page.goto('/');
-    await page.getByRole('button', { name: /Small business/i }).click();
-    await page.getByLabel('Work role').selectOption('privileged_admin');
-    await page.getByRole('button', { name: /Show recommendations/i }).click();
-    await page.locator('.device-card').first().getByRole('button', { name: /Review device/i }).click();
-
-    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
-    await expect(page.locator('.device-image-detail')).toBeVisible();
-    await expect(page.getByText(/Recommendation for: Business · privileged admin/i)).toBeVisible();
-    await expect(page.getByRole('heading', { name: /Evidence and limits/i })).toBeVisible();
-    await page.getByRole('tab', { name: /Security/i }).click();
-    await expect(page.getByRole('heading', { name: /Security score breakdown/i })).toBeVisible();
-    await page.getByRole('tab', { name: /Vendors/i }).click();
-    await expect(page.getByRole('heading', { name: /Where to buy|Vendor offers/i })).toBeVisible();
-    const download = page.waitForEvent('download');
-    await page.getByRole('button', { name: /Download summary/i }).click();
-    await expect((await download).suggestedFilename()).toMatch(/device-decision-\d+\.txt/);
-  });
-
-  test('government context is retained in review and alternatives', async ({ page }) => {
-    await page.goto('/');
-    await page.getByRole('button', { name: /Public sector/i }).click();
-    await page.getByRole('button', { name: /Show recommendations/i }).click();
-    await page.locator('.device-card').first().getByRole('button', { name: /Review device/i }).click();
-
-    await expect(page.getByText(/Recommendation for: Government/i)).toBeVisible();
-    await page.getByRole('button', { name: /Find alternatives/i }).click();
-    await expect(page.getByRole('heading', { name: /Similar choices/i })).toBeVisible();
-  });
-
-  test('filters are reflected in the URL', async ({ page }) => {
-    await page.goto('/');
-    await page.getByRole('button', { name: /Small business/i }).click();
-    await page.getByLabel('Maximum price (£)').fill('1500');
-    await page.getByRole('button', { name: /Show recommendations/i }).click();
-    await expect(page).toHaveURL(/use_case=Work/);
-    await expect(page).toHaveURL(/price_max=1500/);
-  });
-
-  test('operator refresh remains unavailable to public users', async ({ request }) => {
-    const res = await request.post('/async-refresh');
-    expect(res.status()).toBe(503);
-    const json = await res.json();
-    expect(json.error).toBe('operator action is disabled');
-  });
-
-  test('public pilot wording is visible in the application footer', async ({ page }) => {
-    await page.goto('/');
-    await expect(page.locator('footer').getByText(/public pilot/i)).toBeVisible();
-    await expect(page.getByText(/no account, sign-up or personal data/i)).toBeVisible();
-  });
+test('operator refresh remains unavailable to public users', async ({ request }) => {
+  const response = await request.post('/async-refresh');
+  expect(response.status()).toBe(503);
+  expect((await response.json()).error).toBe('operator action is disabled');
 });

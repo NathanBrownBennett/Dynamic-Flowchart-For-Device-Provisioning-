@@ -4,6 +4,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+import requests
+
 
 class SecurityBoundaryTests(unittest.TestCase):
     @classmethod
@@ -15,7 +17,8 @@ class SecurityBoundaryTests(unittest.TestCase):
         os.environ['LIVE_DATA_REQUIRED'] = 'false'
         from app import app
         cls.app = app
-        cls.app.config.update(TESTING=True, ADMIN_TOKEN='test-token', PUBLIC_RATE_LIMIT=10000)
+        cls.app.config.update(TESTING=True, ADMIN_TOKEN='test-token', PUBLIC_RATE_LIMIT=10000,
+                              PRODUCT_LICENSE_TEST_BYPASS=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -27,6 +30,393 @@ class SecurityBoundaryTests(unittest.TestCase):
         self.assertEqual(response.json['status'], 'ok')
         self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
         self.assertEqual(response.headers['X-Frame-Options'], 'DENY')
+        self.assertEqual(response.headers['Cross-Origin-Opener-Policy'], 'same-origin-allow-popups')
+        self.assertIn('identitytoolkit.googleapis.com', response.headers['Content-Security-Policy'])
+        self.assertIn("script-src 'self' https://apis.google.com", response.headers['Content-Security-Policy'])
+        self.assertIn("img-src 'self' https: data: blob:", response.headers['Content-Security-Policy'])
+
+    def test_anonymous_product_data_routes_are_denied_before_license_service_or_data_access(self):
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        client = self.app.test_client()
+        try:
+            with patch('app.check_product_entitlement', create=True) as check_entitlement, \
+                    patch('app.connect_database') as connect_database:
+                responses = [
+                    client.get('/api/v1/catalogue/status'),
+                    client.get('/api/v1/sources/example/status'),
+                    client.get('/api/v1/devices'),
+                    client.get('/api/v1/devices/1'),
+                    client.post('/api/v1/search', json={'query': 'laptop'}),
+                    client.get('/api/v1/devices/1/comparisons'),
+                    client.get('/api/v1/criteria'),
+                    client.get('/flowchart/1.svg'),
+                    client.get('/static/flowcharts/1.svg'),
+                    client.get('/static/images/1.jpg'),
+                    client.post('/search-live', json={'query': 'laptop'}),
+                    client.post('/get-current-price', json={'query': 'laptop'}),
+                    client.get('/api/image-proxy?url=https://127.0.0.1/image.png'),
+                    client.post('/generate-hardening-script', data={'tasks': ['unknown']}),
+                ]
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = True
+
+        self.assertEqual([response.status_code for response in responses], [401] * len(responses))
+        check_entitlement.assert_not_called()
+        connect_database.assert_not_called()
+
+    def test_public_health_endpoints_do_not_disclose_catalogue_inventory(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        try:
+            client = self.app.test_client()
+            health = client.get('/api/v1/healthz')
+            readiness = client.get('/readyz')
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(readiness.status_code, 200)
+        self.assertEqual(client.get('/resources').status_code, 200)
+        self.assertEqual(client.get('/flowchart').status_code, 200)
+        self.assertEqual(client.get('/static/images/backgrounds/1.png').status_code, 200)
+        for response in (health, readiness):
+            self.assertNotIn('product_count', response.json)
+            self.assertNotIn('offer_count', response.json)
+            self.assertNotIn('catalogue_state', response.json)
+
+    def test_anonymous_requests_cannot_fetch_product_screenshots_or_images(self):
+        client = self.app.test_client()
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        try:
+            responses = [
+                client.get('/static/Screenshot%202025-07-10%20at%205.28.03%E2%80%AFPM.png'),
+                client.get('/static/flowchart.png'),
+                client.get('/static/images/1.jpg'),
+            ]
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual([response.status_code for response in responses], [401, 401, 401])
+
+    def test_static_symlink_cannot_escape_the_static_root(self):
+        import tempfile
+        from pathlib import Path
+
+        original_static_folder = self.app.static_folder
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            static_root = base / 'static'
+            outside_root = base / 'outside'
+            (static_root / 'images').mkdir(parents=True)
+            outside_root.mkdir()
+            outside_file = outside_root / 'private.jpg'
+            outside_file.write_bytes(b'private-image')
+            (static_root / 'images' / '1.jpg').symlink_to(outside_file)
+            self.app.static_folder = str(static_root)
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = True
+            try:
+                response = self.app.test_client().get('/static/images/1.jpg')
+            finally:
+                self.app.static_folder = original_static_folder
+                self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_legacy_flowchart_route_cannot_follow_symlink_outside_static_root(self):
+        import tempfile
+        from pathlib import Path
+
+        original_static_folder = self.app.static_folder
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            static_root = base / 'static'
+            flowchart_root = static_root / 'flowcharts'
+            outside_root = base / 'outside'
+            flowchart_root.mkdir(parents=True)
+            outside_root.mkdir()
+            (outside_root / 'private.svg').write_text('<svg>private</svg>', encoding='utf-8')
+            (flowchart_root / 'private.svg').symlink_to(outside_root / 'private.svg')
+            self.app.static_folder = str(static_root)
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = True
+            try:
+                response = self.app.test_client().get('/flowchart/private.svg')
+            finally:
+                self.app.static_folder = original_static_folder
+                self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_firebase_auth_bootstrap_is_public_and_exposes_only_browser_config(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        public_config = {
+            'apiKey': 'public-web-key',
+            'authDomain': 'bstudiob.firebaseapp.com',
+            'projectId': 'bstudiob',
+            'appId': '1:123:web:abc',
+        }
+        try:
+            with patch('app.firebase_web_config', create=True, return_value=public_config):
+                response = self.app.test_client().get('/api/v1/auth/config')
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, public_config)
+
+    def test_every_static_file_has_an_explicit_public_or_entitlement_classification(self):
+        from pathlib import Path
+        import app as app_module
+
+        static_root = Path(self.app.static_folder)
+        existing_files = {
+            path.relative_to(static_root).as_posix()
+            for path in static_root.rglob('*')
+            if path.is_file()
+        }
+        classifications = app_module.STATIC_ASSET_CLASSES
+        expected_public_ui = {
+            'favicon.svg',
+            'index.js',
+            'style.css',
+            'images/backgrounds/1.png',
+            'images/backgrounds/2.jpg',
+        }
+
+        self.assertEqual(set(classifications), existing_files)
+        self.assertEqual(
+            {path for path, access in classifications.items() if access == 'public-ui'},
+            expected_public_ui,
+        )
+        self.assertEqual(
+            set(classifications.values()),
+            {'public-ui', 'entitlement-protected'},
+        )
+
+    def test_static_route_denies_every_protected_asset_but_keeps_ui_assets_public(self):
+        from urllib.parse import quote
+        import app as app_module
+
+        client = self.app.test_client()
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        try:
+            public_paths = sorted(
+                path for path, access in app_module.STATIC_ASSET_CLASSES.items()
+                if access == 'public-ui'
+            )
+            protected_paths = sorted(
+                path for path, access in app_module.STATIC_ASSET_CLASSES.items()
+                if access == 'entitlement-protected'
+            )
+            public_responses = [
+                client.get('/static/' + quote(path, safe='/')) for path in public_paths
+            ]
+            protected_responses = [
+                client.get('/static/' + quote(path, safe='/')) for path in protected_paths
+            ]
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual([response.status_code for response in public_responses], [200] * len(public_paths))
+        self.assertEqual(
+            [response.status_code for response in protected_responses],
+            [401] * len(protected_paths),
+            dict(zip(protected_paths, [response.status_code for response in protected_responses])),
+        )
+        self.assertTrue(any('Screenshot 2025-07-10' in path for path in protected_paths))
+        self.assertIn('flowchart.png', protected_paths)
+        self.assertIn('images/1.jpg', protected_paths)
+
+    def test_valid_entitlement_can_still_load_protected_static_assets(self):
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        try:
+            with patch('app.check_product_entitlement', return_value='allowed'):
+                response = self.app.test_client().get(
+                    '/static/flowchart.png',
+                    headers={'Authorization': 'Bearer fixture-id-token'},
+                )
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = True
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.mimetype.startswith('image/'))
+
+    def test_protected_static_assets_apply_the_public_rate_limit_before_entitlement(self):
+        from app import RATE_LIMIT_STATE
+
+        client = self.app.test_client()
+        address = '127.0.0.1'
+        original_limit = self.app.config['PUBLIC_RATE_LIMIT']
+        original_window = self.app.config['PUBLIC_RATE_WINDOW']
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        RATE_LIMIT_STATE.pop(address, None)
+        self.app.config.update(PUBLIC_RATE_LIMIT=1, PUBLIC_RATE_WINDOW=60,
+                               PRODUCT_LICENSE_TEST_BYPASS=False)
+        try:
+            with patch('app.check_product_entitlement', return_value='allowed') as entitlement:
+                first = client.get('/static/images/1.jpg', headers={'Authorization': 'Bearer valid-test-token'})
+                second = client.get('/static/images/1.jpg', headers={'Authorization': 'Bearer valid-test-token'})
+        finally:
+            RATE_LIMIT_STATE.pop(address, None)
+            self.app.config.update(PUBLIC_RATE_LIMIT=original_limit, PUBLIC_RATE_WINDOW=original_window,
+                                   PRODUCT_LICENSE_TEST_BYPASS=original_bypass)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(entitlement.call_count, 1)
+
+    def test_legacy_flowchart_requests_are_rate_limited_before_entitlement(self):
+        from app import RATE_LIMIT_STATE
+
+        address = '127.0.0.1'
+        original_limit = self.app.config['PUBLIC_RATE_LIMIT']
+        original_window = self.app.config['PUBLIC_RATE_WINDOW']
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        RATE_LIMIT_STATE.pop(address, None)
+        self.app.config.update(PUBLIC_RATE_LIMIT=1, PUBLIC_RATE_WINDOW=60,
+                               PRODUCT_LICENSE_TEST_BYPASS=False)
+        try:
+            with patch('app.check_product_entitlement', return_value='allowed') as entitlement:
+                first = self.app.test_client().get(
+                    '/flowchart/missing.svg', headers={'Authorization': 'Bearer valid-test-token'})
+                second = self.app.test_client().get(
+                    '/flowchart/missing.svg', headers={'Authorization': 'Bearer valid-test-token'})
+        finally:
+            RATE_LIMIT_STATE.pop(address, None)
+            self.app.config.update(PUBLIC_RATE_LIMIT=original_limit, PUBLIC_RATE_WINDOW=original_window,
+                                   PRODUCT_LICENSE_TEST_BYPASS=original_bypass)
+
+        self.assertEqual(first.status_code, 404)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(entitlement.call_count, 1)
+
+    def test_legacy_homepage_fallback_is_rate_limited_before_entitlement(self):
+        from app import RATE_LIMIT_STATE
+
+        address = '127.0.0.1'
+        config_keys = ('PUBLIC_RATE_LIMIT', 'PUBLIC_RATE_WINDOW', 'PRODUCT_LICENSE_TEST_BYPASS',
+                       'FRONTEND_DIST', 'SERVE_FRONTEND_AT_ROOT')
+        original_config = {key: self.app.config[key] for key in config_keys}
+        RATE_LIMIT_STATE.pop(address, None)
+        self.app.config.update(PUBLIC_RATE_LIMIT=1, PUBLIC_RATE_WINDOW=60,
+                               PRODUCT_LICENSE_TEST_BYPASS=False,
+                               FRONTEND_DIST='/path/that/does/not/exist',
+                               SERVE_FRONTEND_AT_ROOT=False)
+        try:
+            with patch('app.check_product_entitlement', return_value='denied') as entitlement:
+                first = self.app.test_client().get('/', headers={'Authorization': 'Bearer valid-test-token'})
+                second = self.app.test_client().get('/', headers={'Authorization': 'Bearer valid-test-token'})
+        finally:
+            RATE_LIMIT_STATE.pop(address, None)
+            self.app.config.update(original_config)
+
+        self.assertEqual(first.status_code, 403)
+        self.assertEqual(second.status_code, 429)
+        self.assertEqual(entitlement.call_count, 1)
+
+    def test_legacy_server_rendered_homepage_cannot_return_catalogue_data_anonymously(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        original_frontend_dist = self.app.config['FRONTEND_DIST']
+        self.app.config.update(PRODUCT_LICENSE_TEST_BYPASS=False,
+                               FRONTEND_DIST='/path/that/does/not/exist')
+        try:
+            with patch('app.check_product_entitlement', create=True) as check_entitlement, \
+                    patch('app.connect_database') as connect_database:
+                response = self.app.test_client().get('/')
+        finally:
+            self.app.config.update(PRODUCT_LICENSE_TEST_BYPASS=original_bypass,
+                                   FRONTEND_DIST=original_frontend_dist)
+
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(b'Apple MacBook Air M2', response.data)
+        check_entitlement.assert_not_called()
+        connect_database.assert_not_called()
+
+    def test_malformed_bearer_tokens_are_rejected_before_entitlement_lookup(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        client = self.app.test_client()
+        try:
+            with patch('app.check_product_entitlement', create=True) as check_entitlement:
+                responses = [
+                    client.get('/api/v1/devices', headers={'Authorization': 'Basic fixture'}),
+                    client.get('/api/v1/devices', headers={'Authorization': 'Bearer token with spaces'}),
+                    client.get('/api/v1/devices', headers={'Authorization': 'Bearer ' + ('x' * 8193)}),
+                ]
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual([response.status_code for response in responses], [401, 401, 401])
+        check_entitlement.assert_not_called()
+
+    def test_central_entitlement_service_outage_denies_a_well_formed_token(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        try:
+            with patch('integrations.licensing.requests.post', side_effect=requests.Timeout):
+                response = self.app.test_client().get(
+                    '/api/v1/devices', headers={'Authorization': 'Bearer plausible-token'}
+                )
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json, {'error': 'licensing_service_unavailable'})
+
+    def test_production_cannot_disable_product_entitlement_with_an_environment_switch(self):
+        original_testing = self.app.config['TESTING']
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config.update(TESTING=False, PRODUCT_LICENSE_TEST_BYPASS=True,
+                               PRODUCT_LICENSE_REQUIRED=False)
+        try:
+            with patch('app.check_product_entitlement', create=True) as check_entitlement:
+                response = self.app.test_client().get('/api/v1/devices')
+        finally:
+            self.app.config.update(TESTING=original_testing,
+                                   PRODUCT_LICENSE_TEST_BYPASS=original_bypass)
+
+        self.assertEqual(response.status_code, 401)
+        check_entitlement.assert_not_called()
+
+    def test_valid_entitlement_is_checked_before_catalogue_data_is_returned(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        from app import connect_database as real_connect_database
+        call_order = []
+        try:
+            with patch('app.check_product_entitlement', side_effect=lambda token: call_order.append('entitlement') or 'allowed', create=True) as check_entitlement, \
+                    patch('app.connect_database', side_effect=lambda: call_order.append('data') or real_connect_database()):
+                response = self.app.test_client().get(
+                    '/api/v1/devices', headers={'Authorization': 'Bearer fixture-id-token'}
+                )
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(call_order[0], 'entitlement')
+        self.assertIn('data', call_order)
+        check_entitlement.assert_called_once_with('fixture-id-token')
+
+    def test_denied_and_unavailable_license_service_responses_fail_closed(self):
+        original_bypass = self.app.config['PRODUCT_LICENSE_TEST_BYPASS']
+        self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = False
+        client = self.app.test_client()
+        try:
+            with patch('app.check_product_entitlement', return_value='denied', create=True):
+                denied = client.get('/api/v1/devices', headers={'Authorization': 'Bearer fixture-id-token'})
+            with patch('app.check_product_entitlement', return_value='unavailable', create=True):
+                unavailable = client.get('/api/v1/devices', headers={'Authorization': 'Bearer fixture-id-token'})
+        finally:
+            self.app.config['PRODUCT_LICENSE_TEST_BYPASS'] = original_bypass
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json, {'error': 'product_entitlement_required'})
+        self.assertEqual(unavailable.status_code, 503)
+        self.assertEqual(unavailable.json, {'error': 'licensing_service_unavailable'})
 
     def test_operator_routes_require_bearer_token(self):
         client = self.app.test_client()
@@ -62,6 +452,28 @@ class SecurityBoundaryTests(unittest.TestCase):
                 '/api/image-proxy?url=https://media.johnlewiscontent.com/image.png'
             )
         self.assertEqual(response.status_code, 413)
+
+    def test_entitlement_protected_image_responses_cannot_be_shared_cached(self):
+        class FakeResponse:
+            headers = {'Content-Type': 'image/png', 'Content-Length': '3'}
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size):
+                return [b'png']
+
+            def close(self):
+                return None
+
+        with patch('app._is_public_hostname', return_value=True), \
+                patch('app.requests.get', return_value=FakeResponse()):
+            response = self.app.test_client().get(
+                '/api/image-proxy?url=https://media.johnlewiscontent.com/image.png'
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
 
     def test_versioned_api_contract_and_frontend_mount(self):
         client = self.app.test_client()
@@ -495,11 +907,12 @@ class SecurityBoundaryTests(unittest.TestCase):
         support.assert_called_once_with(selected_ids)
 
     def test_legacy_detail_redirects_without_rendering_graphviz(self):
-        with patch('app.create_flowchart') as flowchart:
+        with patch('app.create_flowchart') as flowchart, patch('app.connect_database') as database:
             response = self.app.test_client().get('/device/1')
         self.assertEqual(response.status_code, 308)
         self.assertEqual(response.headers['Location'], '/#device/1')
         flowchart.assert_not_called()
+        database.assert_not_called()
 
     def test_partial_retailer_refresh_preserves_fuller_catalogue(self):
         import app as app_module
