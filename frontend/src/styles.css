@@ -187,6 +187,16 @@ li { margin: 8px 0; color: #5f6f84; font-size: .78rem; line-height: 1.4; }
 .hardening-steps strong { color: var(--ink); font-size: .8rem; }
 .hardening-steps span, .hardening-steps small { color: #5f7188; font-size: .74rem; line-height: 1.45; }
 .hardening-steps small b { color: #365f9e; }
+.mac-audit-card { margin: 16px 0 22px; padding: clamp(18px, 3vw, 26px); border: 1px solid #a9cad1; border-radius: 16px; background: linear-gradient(135deg, #effaf8 0%, #f5f9fc 65%, #fff 100%); box-shadow: 0 12px 30px rgba(12, 91, 102, .08); }
+.mac-audit-heading { display: flex; align-items: center; gap: 12px; }
+.mac-audit-mark { display: grid; width: 42px; height: 42px; flex: 0 0 42px; place-items: center; border-radius: 12px; color: #dffbf1; background: #075d63; font-size: 1.7rem; }
+.mac-audit-heading h2 { margin: 3px 0 0; color: #123d47; font-size: clamp(1.1rem, 2.5vw, 1.4rem); }
+.mac-audit-card > p { max-width: 75ch; margin: 13px 0; color: #31545c; font-size: .88rem; line-height: 1.55; }
+.mac-audit-steps { display: grid; gap: 6px; margin: 15px 0; padding-left: 22px; color: #254a52; font-size: .85rem; line-height: 1.4; }
+.mac-audit-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mac-audit-actions a { white-space: nowrap; }
+.mac-audit-actions span { max-width: 48ch; color: #3b5c63; font-size: .8rem; line-height: 1.45; }
+.mac-audit-card > .mac-audit-limit { margin-bottom: 0; font-size: .78rem; }
 .text-button { padding: 0; color: var(--blue); font-size: .77rem; font-weight: 800; }
 .benchmark-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 13px 0; }
 .benchmark-grid .metric { padding: 10px; border-radius: 9px; background: #fff; }

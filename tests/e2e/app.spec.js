@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const fs = require('node:fs');
 
 test.describe('Device Provisioning Toolkit - interactive pilot', () => {
   test('home page explains the decision workflow', async ({ page }) => {
@@ -52,6 +53,28 @@ test.describe('Device Provisioning Toolkit - interactive pilot', () => {
     await page.getByRole('tab', { name: /Performance/i }).click();
     await expect(page.getByRole('heading', { name: /What the known specifications suggest/i })).toBeVisible();
     await expect(page.getByRole('heading', { name: /Improve performance/i })).toBeVisible();
+  });
+
+  test('Mac purchase guidance includes the local MacDexSec audit only for macOS', async ({ page }) => {
+    let operatingSystem = 'macOS';
+    await page.route('**/api/v1/devices/901?*', (route) => route.fulfill({
+      json: { item: { id: 901, name: 'Fixture laptop', os: operatingSystem, category: 'Laptops', cpu_vendor: 'Apple', security: {}, benchmark: {}, catalogue: {} } }
+    }));
+    await page.goto('/#device/901');
+    await expect(page.getByRole('heading', { name: 'Audit your Mac when it arrives.' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /Get MacDexSec/i })).toHaveAttribute('href', 'https://bstudiob.co.uk/macdexsec.html#downloads');
+    await expect(page.locator('.mac-audit-card')).toContainText('Reports stay on your Mac');
+    const macSummary = page.waitForEvent('download');
+    await page.getByRole('button', { name: /Download summary/i }).click();
+    expect(fs.readFileSync(await (await macSummary).path(), 'utf8')).toContain('MacDexSec download: https://bstudiob.co.uk/macdexsec.html#downloads');
+
+    operatingSystem = 'Windows 11';
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Fixture laptop' })).toBeVisible();
+    await expect(page.locator('.mac-audit-card')).toHaveCount(0);
+    const windowsSummary = page.waitForEvent('download');
+    await page.getByRole('button', { name: /Download summary/i }).click();
+    expect(fs.readFileSync(await (await windowsSummary).path(), 'utf8')).not.toContain('MacDexSec download:');
   });
 
   test('business role context reaches device review', async ({ page }) => {
