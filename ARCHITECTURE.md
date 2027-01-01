@@ -88,7 +88,8 @@ The Worker verifies the signed identity and checks the current DPT licence in
 one request. The adapter accepts only the exact product and literal `allow: true`.
 It stores no PLM session cookie and checks every protected request. Missing or
 invalid identity is denied, and an unavailable or mismatched service fails
-closed. The DPT candidate has not been deployed. Do
+closed. A DPT-only containment deploy will deny licensed browse until the PLM
+Worker route is also deployed. Do
 not treat an email, browser-only session, client-side flag, or unverified
 bearer token as proof. Once deployed, missing credentials should receive
 `401`, denied entitlements `403`, and a licensing outage `503` without reading

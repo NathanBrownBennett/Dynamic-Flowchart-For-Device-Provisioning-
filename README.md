@@ -80,8 +80,9 @@ frontend automatically, but is not required.
   redirect to the app and does not look up or disclose a device. Even catalogue
   status/freshness is licensed product data and requires entitlement. The
   DPT-specific central verifier is implemented in the companion PLM Worker
-  candidate; hosted access remains unverified until both candidates are deployed
-  and tested with an authorised licensed account.
+  candidate. The DPT gate may be deployed first to contain anonymous access;
+  licensed browse remains unavailable until that Worker is deployed and tested
+  with an authorised licensed account.
 - Provider data is intentionally not fetched in a browser request. A future
   permitted feed/API worker should record source, retrieval time and expiry.
 - Performance figures will be published after a representative hosted load

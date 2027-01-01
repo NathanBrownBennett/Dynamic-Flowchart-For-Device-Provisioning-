@@ -16,12 +16,14 @@ PLM Worker 81 passed and one optional test skipped, and Chromium browser 11
 passed with deterministic identity fixtures. Hosted checks remain pending. The
 public DPT host still serves anonymous protected data.
 
-**Release decision: NO-GO until hosted verification.** Deploy PLM staging
-first, then verify its new route without storing a real ID token in logs.
-Deploy DPT only after checking the staging database and completing an
-authorised licensed-user journey, anonymous denial, revocation, outage and
-operator-mutation tests. Earlier entries are historical snapshots, including
-the old cookie-based adapter.
+**Release decision: containment only.** The current public host exposes
+catalogue data and images anonymously. Deploying this gate before the PLM
+route is available will deliberately close those reads while leaving licensed
+browse unavailable (`503`). That is not a usable product release. After the
+hosted anonymous-deny matrix passes, stage the PLM Worker, then verify an
+authorised licensed-user journey, revocation, outage and operator-mutation
+boundaries. Do not claim the product is fully launched until those checks pass.
+Earlier entries are historical snapshots, including the old cookie-based adapter.
 
 Date: 2026-10-24
 
